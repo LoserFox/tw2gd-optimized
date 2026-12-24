@@ -146,11 +146,14 @@ func _initialize():
 });
 test('sMath is a standalone pure compatibility class and emitted calls are namespaced',async t=>{
  assert.equal(namespaceMath('    x = scratch_add(number(v), "number(1)") # scratch_add(1,2)'), '    x = sMath.add(sMath.number(v), "number(1)") # scratch_add(1,2)');
- const source=await prepare(await demo());
+ const source=await prepare(await edit(b=>{b.init.inputs.VALUE=[1,[10,'hello']];}));
  const modern=await emit(source),legacy=await emit(source,{readability:{sMathClass:false}});
  assert.ok(modern.files.has('compat/s_math.gd'));
  assert.match(modern.files.get('actors/actor_arrow/actor_arrow.gd'),/sMath\./);
  assert.doesNotMatch(legacy.files.get('actors/actor_arrow/actor_arrow.gd'),/sMath\./);
+ // Purely finite-numeric projects should statically eliminate sMath arithmetic/comparison calls.
+ const pureDemo=await emit(await prepare(await demo()));
+ assert.doesNotMatch(pureDemo.files.get('actors/actor_arrow/actor_arrow.gd'),/sMath\.(add|subtract|multiply|divide|greater|less|equal|number)\(/);
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'tw2gd-smath-'));
  t.after(()=>fs.rm(root,{recursive:true,force:true}));
  await writeProject(root+'/modern',modern);await writeProject(root+'/legacy',legacy);

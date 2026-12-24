@@ -88,33 +88,157 @@ function commandProcedures(target) {
 // Whole-project, flow-insensitive numeric proof. Initial values and every
 // reachable write (including writes by other sprites to Stage) constrain
 // a variable. Iterate the greatest fixed point for variable-to-variable
-// copies. Type masks come from the pinned TW IR; NUMBER excludes NaN.
+// copies and finite arithmetic expressions. Type masks come from the pinned
+// TW IR; NUMBER excludes NaN.
+const FINITE_REPORTERS = new Set([
+  'cast.toInteger', 'op.length', 'list.length', 'list.indexOf',
+  'looks.costumeNumber', 'looks.backdropNumber', 'looks.size',
+  'motion.x', 'motion.y', 'motion.direction',
+  'mouse.x', 'mouse.y', 'timer.get', 'control.counter',
+  'sensing.daysSince2000', 'sensing.year', 'sensing.month', 'sensing.date',
+  'sensing.dayofweek', 'sensing.hour', 'sensing.minute', 'sensing.second',
+]);
+
+function isFiniteConstValue(v: any): boolean {
+  return typeof v === 'number' && Number.isFinite(v) && Math.abs(v) < 1e100;
+}
+
+function isNonZeroFiniteConstNode(node: any): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const raw = node.opcode === 'cast.toNumber' ? node.inputs?.target : node;
+  if (!raw || raw.opcode !== 'constant') return false;
+  const v = raw.inputs?.value;
+  if (typeof v === 'number') return Number.isFinite(v) && Math.abs(v) >= 1e-100 && Math.abs(v) < 1e100;
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) return false;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && Math.abs(n) >= 1e-100 && Math.abs(n) < 1e100;
+  }
+  return false;
+}
+
 function stateTypes(targets) {
   const stage=targets.find(t=>t.stage),records=new Map();
   const ref=(t,v)=>records.get((v.scope==='stage'?stage.name:t.name)+'\0'+v.id);
   for(const t of targets)for(const v of t.vars)records.set(t.name+'\0'+v.id,{t,v,writes:[]});
-  function walk(value,t) {
-    if(!value||typeof value!=='object')return;
-    if(value.opcode==='var.set')ref(t,value.inputs.variable)?.writes.push(value.inputs.value);
-    if(value.opcode==='control.for')ref(t,value.inputs.variable)?.writes.push({type:InputType.NUMBER});
-    for(const child of Object.values(value))walk(child,t);
-  }
-  for(const t of targets)for(const s of [...t.scripts,...t.procedures])walk(s.body,t);
-  const numeric=new Set([...records.values()].filter(r=>r.v.type!=='list'&&typeof r.v.value==='number'));
-  const stable=new Set([...numeric].filter(r=>!Number.isNaN(r.v.value)));
-  function infer(set,mask) {
-    let changed=true;
-    while(changed) {
-      changed=false;
-      for(const r of set) if(r.writes.some(value=>{
-        if(value.opcode==='var.get')return !set.has(ref(r.t,value.inputs.variable));
-        if(value.opcode==='constant')return typeof value.inputs.value!=='number'||(!(mask&InputType.NUMBER_NAN)&&Number.isNaN(value.inputs.value));
-        return !value.type || (value.type&~mask)!==0;
-      })) {set.delete(r);changed=true;}
+  // Track every call-site argument passed to each procedure parameter so
+  // finite-float variables and finite-float parameters reinforce each other.
+  const paramCalls = new Map<string, Array<{t: any, ownerVariant: string | null, arg: any}>>();
+  const paramKey = (t, variant, idx) => t.name + '\0' + variant + '\0' + idx;
+  for (const t of targets) {
+    for (const p of t.procedures) {
+      for (let i = 0; i < p.args.length; i++) paramCalls.set(paramKey(t, p.variant, i), []);
     }
   }
-  infer(numeric,InputType.NUMBER_OR_NAN);infer(stable,InputType.NUMBER);
-  return {numeric:(t,v)=>numeric.has(ref(t,v)),stable:(t,v)=>stable.has(ref(t,v)),numericOwn:(t,id)=>numeric.has(records.get(t.name+'\0'+id))};
+  function walk(value,t,ownerVariant) {
+    if(!value||typeof value!=='object')return;
+    if(value.opcode==='var.set')ref(t,value.inputs.variable)?.writes.push({value:value.inputs.value,t,ownerVariant});
+    if(value.opcode==='control.for')ref(t,value.inputs.variable)?.writes.push({value:{opcode:'constant',inputs:{value:0},type:InputType.NUMBER},t,ownerVariant});
+    if(value.opcode==='procedures.call') {
+      const args = value.inputs.arguments || [];
+      for (let i = 0; i < args.length; i++) {
+        paramCalls.get(paramKey(t, value.inputs.variant, i))?.push({t, ownerVariant, arg: args[i]});
+      }
+    }
+    for(const child of Object.values(value))walk(child,t,ownerVariant);
+  }
+  for(const t of targets) {
+    for(const s of t.scripts)walk(s.body,t,null);
+    for(const p of t.procedures)walk(p.body,t,p.variant);
+  }
+  const numeric=new Set([...records.values()].filter(r=>r.v.type!=='list'&&typeof r.v.value==='number'));
+  const stable=new Set([...numeric].filter(r=>isFiniteConstValue(r.v.value)));
+  const numericParams=new Set([...paramCalls.entries()].filter(([,calls])=>calls.length>0).map(([k])=>k));
+  const stableParams=new Set(numericParams);
+
+  function isNumericExpr(node, t, ownerVariant): boolean {
+    if (!node || typeof node !== 'object') return false;
+    const op = node.opcode, a = node.inputs;
+    if (op === 'var.get') return numeric.has(ref(t, a.variable));
+    if (op === 'constant') return typeof a.value === 'number';
+    if (op === 'procedures.argument') return ownerVariant != null && numericParams.has(paramKey(t, ownerVariant, a.index));
+    return Boolean(node.type && (node.type & ~InputType.NUMBER_OR_NAN) === 0);
+  }
+
+  function isFiniteExpr(node, t, ownerVariant): boolean {
+    if (!node || typeof node !== 'object') return false;
+    const op = node.opcode, a = node.inputs;
+    if (op === 'constant') return isFiniteConstValue(a.value);
+    if (op === 'var.get') return stable.has(ref(t, a.variable));
+    if (op === 'procedures.argument') return ownerVariant != null && stableParams.has(paramKey(t, ownerVariant, a.index));
+    if (op === 'cast.toNumber') {
+      // sMath.number() always returns a non-NaN float (NaN -> 0.0), matching
+      // TurboWarp IR's own InputType.NUMBER tag on cast.toNumber.
+      const target = a.target;
+      if (target?.opcode === 'constant') {
+        const v = target.inputs?.value;
+        if (typeof v === 'number') return Number.isFinite(v) && Math.abs(v) < 1e100;
+        if (typeof v === 'string') return !/^\s*[+-]?Infinity\s*$/i.test(v);
+      }
+      return true;
+    }
+    if (op === 'op.add' || op === 'op.subtract' || op === 'op.multiply') {
+      return isFiniteExpr(a.left, t, ownerVariant) && isFiniteExpr(a.right, t, ownerVariant);
+    }
+    if (op === 'op.divide' || op === 'op.mod') {
+      return isFiniteExpr(a.left, t, ownerVariant) && isNonZeroFiniteConstNode(a.right);
+    }
+    if (op === 'op.sin' || op === 'op.cos' || op === 'op.atan' ||
+        op === 'op.abs' || op === 'op.floor' || op === 'op.ceiling' || op === 'op.round') {
+      return isFiniteExpr(a.value, t, ownerVariant);
+    }
+    if (op === 'op.random') {
+      return isFiniteExpr(a.low, t, ownerVariant) && isFiniteExpr(a.high, t, ownerVariant);
+    }
+    if (FINITE_REPORTERS.has(op)) return true;
+    return Boolean(node.type && (node.type & ~InputType.NUMBER) === 0);
+  }
+
+  // Greatest fixed point for numeric (float, possibly NaN/Inf).
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const r of numeric) {
+      if (r.writes.some(w => !isNumericExpr(w.value, w.t, w.ownerVariant))) {
+        numeric.delete(r);
+        changed = true;
+      }
+    }
+    for (const k of numericParams) {
+      const calls = paramCalls.get(k)!;
+      if (calls.some(c => !isNumericExpr(c.arg, c.t, c.ownerVariant))) {
+        numericParams.delete(k);
+        changed = true;
+      }
+    }
+  }
+
+  // Greatest fixed point for stable (finite non-NaN float).
+  changed = true;
+  while (changed) {
+    changed = false;
+    for (const r of stable) {
+      if (r.writes.some(w => !isFiniteExpr(w.value, w.t, w.ownerVariant))) {
+        stable.delete(r);
+        changed = true;
+      }
+    }
+    for (const k of stableParams) {
+      const calls = paramCalls.get(k)!;
+      if (calls.some(c => !isFiniteExpr(c.arg, c.t, c.ownerVariant))) {
+        stableParams.delete(k);
+        changed = true;
+      }
+    }
+  }
+
+  return {
+    numeric:(t,v)=>numeric.has(ref(t,v)),
+    stable:(t,v)=>stable.has(ref(t,v)),
+    numericOwn:(t,id)=>numeric.has(records.get(t.name+'\0'+id)),
+    stableParam:(t,variant,i)=>variant!=null&&stableParams.has(paramKey(t,variant,i)),
+  };
 }
 export { commandProcedures };
 export { stateTypes };
