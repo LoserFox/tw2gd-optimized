@@ -114,22 +114,46 @@ export function canonicalIntString(v: any): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
+function evalConstNumber(node: any): number | null {
+  if (!node || typeof node !== 'object') return null;
+  if (node.opcode === 'cast.toNumber') return evalConstNumber(node.inputs?.target);
+  if (node.opcode === 'constant') {
+    const v = node.inputs?.value;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) return null;
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : null;
+    }
+    return null;
+  }
+  const op = node.opcode, a = node.inputs;
+  if (op === 'op.add' || op === 'op.subtract' || op === 'op.multiply' || op === 'op.divide') {
+    const l = evalConstNumber(a?.left), r = evalConstNumber(a?.right);
+    if (l === null || r === null) return null;
+    const res = op === 'op.add' ? l + r : op === 'op.subtract' ? l - r : op === 'op.multiply' ? l * r : (r === 0 ? NaN : l / r);
+    return Number.isFinite(res) ? res : null;
+  }
+  return null;
+}
+
 function isNonZeroFiniteConstNode(node: any): boolean {
+  const n = evalConstNumber(node);
+  return n !== null && Math.abs(n) >= 1e-100 && Math.abs(n) < 1e100;
+}
+
+function isInfinityConstNode(node: any): boolean {
   if (!node || typeof node !== 'object') return false;
   const raw = node.opcode === 'cast.toNumber' ? node.inputs?.target : node;
   if (!raw || raw.opcode !== 'constant') return false;
   const v = raw.inputs?.value;
-  if (typeof v === 'number') return Number.isFinite(v) && Math.abs(v) >= 1e-100 && Math.abs(v) < 1e100;
-  if (typeof v === 'string') {
-    const trimmed = v.trim();
-    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) return false;
-    const n = Number(trimmed);
-    return Number.isFinite(n) && Math.abs(n) >= 1e-100 && Math.abs(n) < 1e100;
-  }
+  if (typeof v === 'number') return !Number.isFinite(v) || Math.abs(v) >= 1e100;
+  if (typeof v === 'string') return /^\s*[+-]?Infinity\s*$/i.test(v);
   return false;
 }
 
-function stateTypes(targets) {
+function stateTypes(targets, useNumericArgs = false) {
   const stage=targets.find(t=>t.stage),records=new Map();
   const ref=(t,v)=>records.get((v.scope==='stage'?stage.name:t.name)+'\0'+v.id);
   for(const t of targets)for(const v of t.vars)records.set(t.name+'\0'+v.id,{t,v,writes:[]});
@@ -137,9 +161,16 @@ function stateTypes(targets) {
   // finite-float variables and finite-float parameters reinforce each other.
   const paramCalls = new Map<string, Array<{t: any, ownerVariant: string | null, arg: any}>>();
   const paramKey = (t, variant, idx) => t.name + '\0' + variant + '\0' + idx;
+  const coercedParams = new Set<string>();
   for (const t of targets) {
+    const numUse = useNumericArgs ? numericArgumentUse(t) : null;
     for (const p of t.procedures) {
-      for (let i = 0; i < p.args.length; i++) paramCalls.set(paramKey(t, p.variant, i), []);
+      const flags = numUse?.get(p.variant);
+      for (let i = 0; i < p.args.length; i++) {
+        const pk = paramKey(t, p.variant, i);
+        paramCalls.set(pk, []);
+        if (flags?.[i]) coercedParams.add(pk);
+      }
     }
   }
   const nameSensitiveVars = new Set<any>();
@@ -218,6 +249,7 @@ function stateTypes(targets) {
       for (let i = 0; i < args.length; i++) {
         const pk = paramKey(t, value.inputs.variant, i);
         paramCalls.get(pk)?.push({t, ownerVariant, arg: args[i]});
+        if (coercedParams.has(pk)) recordNumericRead(args[i], t);
         if (args[i]?.opcode === 'var.get') {
           const src = ref(t, args[i].inputs.variable);
           if (src) varToParamEdges.push({param: pk, src});
@@ -333,6 +365,7 @@ function stateTypes(targets) {
       }
     }
     for (const k of numericParams) {
+      if (coercedParams.has(k)) continue;
       const calls = paramCalls.get(k)!;
       if (calls.some(c => !isNumericExpr(c.arg, c.t, c.ownerVariant, false))) {
         numericParams.delete(k);
@@ -354,6 +387,13 @@ function stateTypes(targets) {
     }
     for (const k of stableParams) {
       const calls = paramCalls.get(k)!;
+      if (coercedParams.has(k)) {
+        if (calls.some(c => isInfinityConstNode(c.arg))) {
+          stableParams.delete(k);
+          changed = true;
+        }
+        continue;
+      }
       if (calls.some(c => !isFiniteExpr(c.arg, c.t, c.ownerVariant, false))) {
         stableParams.delete(k);
         changed = true;

@@ -438,10 +438,31 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     }
     return counts;
   }
-  // Loop-invariant expressions may move before the loop only when nothing in
-  // the body can change their inputs. Calls, list writes and yields can run
-  // other scripts, so those cases may only hoist non-global, non-argument math.
-  function loopEffects(blocks, effects = {written:new Set<string>(), listsWritten:new Set<string>(), unsafe:false, unknown:false}) {
+  // Compute transitive side-effects per procedure on this target so loops
+  // calling pure-visual/local procedures can hoist loop-invariant globals.
+  const LIST_MUTATORS = new Set(['list.add', 'list.delete', 'list.deleteAll', 'list.insert', 'list.replace']);
+  function scanEffects(blocks, effects, procCallsOut?: Set<string>) {
+    function scanExpr(node) {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { for (const c of node) scanExpr(c); return; }
+      if (node.opcode === 'procedures.call') {
+        if (procCallsOut) procCallsOut.add(node.inputs.variant);
+        else {
+          const pe = procEffects.get(node.inputs.variant);
+          if (pe) {
+            for (const id of pe.written) effects.written.add(id);
+            for (const id of pe.listsWritten) effects.listsWritten.add(id);
+            if (pe.unsafe) effects.unsafe = true;
+            if (pe.unknown) effects.unknown = true;
+          } else {
+            effects.unsafe = true;
+          }
+        }
+      }
+      for (const [k, child] of Object.entries(node)) {
+        if (k !== 'blocks' && k !== 'variable' && k !== 'list') scanExpr(child);
+      }
+    }
     for (const block of blocks || []) {
       const op = block.opcode;
       if (op === 'var.set' || op === 'var.change') {
@@ -450,23 +471,70 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           effects.written.add(String(v.id));
           if (!t.vars.some(own => String(own.id) === String(v.id))) effects.unknown = true;
         }
-      } else if (op && op.startsWith('list.')) {
+      } else if (op && LIST_MUTATORS.has(op)) {
         const v = block.inputs.list;
         if (v) effects.listsWritten.add(String(v.id));
+      } else if (op === 'procedures.call') {
+        if (procCallsOut) procCallsOut.add(block.inputs.variant);
+        else {
+          const pe = procEffects.get(block.inputs.variant);
+          if (pe) {
+            for (const id of pe.written) effects.written.add(id);
+            for (const id of pe.listsWritten) effects.listsWritten.add(id);
+            if (pe.unsafe) effects.unsafe = true;
+            if (pe.unknown) effects.unknown = true;
+          } else {
+            effects.unsafe = true;
+          }
+        }
       } else if (op && !op.startsWith('motion.') && !op.startsWith('looks.') &&
                  !op.startsWith('pen.') && op !== 'control.if' &&
                  op !== 'control.repeat' && op !== 'control.while' && op !== 'control.for') {
         effects.unsafe = true;
       }
+      if (block.inputs) {
+        for (const [k, child] of Object.entries(block.inputs)) {
+          if (k !== 'whenTrue' && k !== 'whenFalse' && k !== 'do' && k !== 'variable' && k !== 'list') scanExpr(child);
+        }
+      }
       if (op === 'control.if') {
-        loopEffects(block.inputs.whenTrue?.blocks, effects);
-        loopEffects(block.inputs.whenFalse?.blocks, effects);
+        scanEffects(block.inputs.whenTrue?.blocks, effects, procCallsOut);
+        scanEffects(block.inputs.whenFalse?.blocks, effects, procCallsOut);
       } else if (op === 'control.repeat' || op === 'control.while' || op === 'control.for') {
-        loopEffects(block.inputs.do?.blocks, effects);
+        scanEffects(block.inputs.do?.blocks, effects, procCallsOut);
       }
       if (block.yields) effects.unsafe = true;
     }
     return effects;
+  }
+  const procEffects = new Map<string, {written: Set<string>, listsWritten: Set<string>, unsafe: boolean, unknown: boolean, calls: Set<string>}>();
+  for (const p of t.procedures) {
+    const eff = {written: new Set<string>(), listsWritten: new Set<string>(), unsafe: Boolean(p.yields), unknown: false, calls: new Set<string>()};
+    scanEffects(p.body?.blocks, eff, eff.calls);
+    procEffects.set(p.variant, eff);
+  }
+  let peChanged = true;
+  while (peChanged) {
+    peChanged = false;
+    for (const [, eff] of procEffects) {
+      for (const callee of eff.calls) {
+        const ce = procEffects.get(callee);
+        if (!ce) {
+          if (!eff.unsafe) { eff.unsafe = true; peChanged = true; }
+          continue;
+        }
+        for (const id of ce.written) if (!eff.written.has(id)) { eff.written.add(id); peChanged = true; }
+        for (const id of ce.listsWritten) if (!eff.listsWritten.has(id)) { eff.listsWritten.add(id); peChanged = true; }
+        if (ce.unsafe && !eff.unsafe) { eff.unsafe = true; peChanged = true; }
+        if (ce.unknown && !eff.unknown) { eff.unknown = true; peChanged = true; }
+      }
+    }
+  }
+  // Loop-invariant expressions may move before the loop only when nothing in
+  // the body can change their inputs. Calls, list writes and yields can run
+  // other scripts, so those cases may only hoist non-global, non-argument math.
+  function loopEffects(blocks, effects = {written:new Set<string>(), listsWritten:new Set<string>(), unsafe:false, unknown:false}) {
+    return scanEffects(blocks, effects);
   }
   function hoistLoopInvariants(blocks, yields) {
     const effects = loopEffects(blocks);
@@ -507,16 +575,21 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     const recursive = scheduled && !owner.warp && owner.name === p.name;
     const capture = recursive || a.arguments.some(containsReporter);
     const args = a.arguments.map((arg,i) => {
-      if (numericUse.get(p.variant)?.[i] && arg.opcode === 'constant') {
-        const folded = finiteStringConst(arg.inputs.value);
-        if (folded !== null) return literal(folded);
-      }
-      const value=capture?freeze(expr(arg)):expr(arg);
       if (numericUse.get(p.variant)?.[i]) {
-        if (isStaticFloat(arg, true)) return value;
-        if (!arg.type||(arg.type&~InputType.NUMBER)!==0) return `number(${value})`;
+        if (arg.opcode === 'constant') {
+          const folded = finiteStringConst(arg.inputs.value);
+          if (folded !== null) return literal(folded);
+        }
+        if (arg.opcode === 'list.get' && isStaticFloat(arg.inputs?.index, true)) {
+          const fused = `list_get_num(${ref(arg.inputs.list)}, ${expr(arg.inputs.index)})`;
+          return capture ? freeze(fused) : fused;
+        }
+        const value = capture ? freeze(expr(arg)) : expr(arg);
+        if (isNonNaNFloat(arg, true)) return value;
+        if (!arg.type || (arg.type & ~InputType.NUMBER) !== 0) return `number(${value})`;
+        return value;
       }
-      return value;
+      return capture ? freeze(expr(arg)) : expr(arg);
     });
     if (recursive) {
       exprEmit('await clock.yield_thread(_ctx)');
@@ -1181,7 +1254,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               exprEmit=emit;
             } else emit(`while ${readability.formatData?statementExpr(expr(a.condition)):expr(a.condition)}:`);
           }
-          if (scheduled && owner.warp && !a.warpTimer) emit('    if not clock.consume_fuel(_ctx): '+finish());
+          if (scheduled && owner.warp && !a.warpTimer) {
+            emit('    _ctx.fuel -= 1');
+            emit('    if _ctx.fuel < 0:');
+            emit('        clock.exhaust_fuel(_ctx)');
+            emit('        ' + finish());
+          }
           const loopEff = loopEffects(a.do.blocks);
           if (willYield || loopEff.unsafe || loopEff.unknown) knownFloatVars.clear();
           else for (const id of loopEff.written) knownFloatVars.delete(id);
@@ -1228,7 +1306,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           } else emit(`while ${loop} < ${expr(a.count)}:`);
           emit(`    ${loop} += 1`);
           emit(`    ${ref(a.variable)} = float(${loop})`);
-          if (!b.yields) emit('    if not clock.consume_fuel(_ctx): '+finish());
+          if (!b.yields) {
+            emit('    _ctx.fuel -= 1');
+            emit('    if _ctx.fuel < 0:');
+            emit('        clock.exhaust_fuel(_ctx)');
+            emit('        ' + finish());
+          }
           knownFloatVars.clear();
           stack(a.do.blocks,depth+1);
           knownFloatVars.clear();
@@ -1421,14 +1504,16 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           else if (a.opcode === 'sound_stopallsounds') emit('clock.stop_all_audio()');
           else if (a.opcode === 'sound_cleareffects') emit('clear_sound_effects()');
           else if (a.opcode === 'sound_seteffectto' || a.opcode === 'sound_changeeffectby') {
-            emit(`set_sound_effect(${literal(a.fields.EFFECT.toLowerCase())}, number(${expr(inputs.VALUE)}), ${a.opcode === 'sound_changeeffectby'})`);
+            const sv = isNonNaNFloat(inputs.VALUE, true) ? expr(inputs.VALUE) : `number(${expr(inputs.VALUE)})`;
+            emit(`set_sound_effect(${literal(a.fields.EFFECT.toLowerCase())}, ${sv}, ${a.opcode === 'sound_changeeffectby'})`);
             emit('if clock.misc_limits:');
             emit('    await clock.wait_thread_seconds(_ctx, 0.0, false)');
             emit('    if _ctx.stopped: '+finish());
             emit('else: clock.mark_redraw(true)');
           }
           else if (a.opcode === 'sound_setvolumeto' || a.opcode === 'sound_changevolumeby') {
-            emit(`set_sound_volume(number(${expr(inputs.VOLUME)}), ${a.opcode === 'sound_changevolumeby'})`);
+            const sv = isNonNaNFloat(inputs.VOLUME, true) ? expr(inputs.VOLUME) : `number(${expr(inputs.VOLUME)})`;
+            emit(`set_sound_volume(${sv}, ${a.opcode === 'sound_changevolumeby'})`);
             emit('if clock.misc_limits:');
             emit('    await clock.wait_thread_seconds(_ctx, 0.0, false)');
             emit('    if _ctx.stopped: '+finish());
@@ -1437,8 +1522,9 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           else if (a.opcode === 'looks_sayforsecs' || a.opcode === 'looks_thinkforsecs') {
             const token = name('bubble_', 'usage');
             const kind = a.opcode === 'looks_thinkforsecs' ? 'think' : 'say';
+            const secs = isNonNaNFloat(inputs.SECS, true) ? expr(inputs.SECS) : `number(${expr(inputs.SECS)})`;
             emit(`var ${token} := say_message(${expr(inputs.MESSAGE)}, ${literal(kind)})`);
-            emit(`await clock.wait_thread_seconds(_ctx, number(${expr(inputs.SECS)}), false)`);
+            emit(`await clock.wait_thread_seconds(_ctx, ${secs}, false)`);
             emit('if _ctx.stopped: '+finish());
             emit(`clear_speech(${token})`);
           }

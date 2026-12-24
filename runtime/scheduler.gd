@@ -269,9 +269,12 @@ func consume_fuel(job: ScriptThread) -> bool:
 	job.fuel -= 1
 	if job.fuel >= 0:
 		return true
+	exhaust_fuel(job)
+	return false
+
+func exhaust_fuel(job: ScriptThread) -> void:
 	push_error("Synchronous Warp loop exceeded the safety instruction budget")
 	job.stopped = true
-	return false
 
 func cancel_thread(job: ScriptThread) -> void:
 	var previous := job.state

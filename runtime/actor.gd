@@ -758,10 +758,18 @@ func list_position(length: int, index: Variant) -> int:
 	return floori(n) - 1
 
 func scratch_random(a: Variant, b: Variant, ints: bool, floats: bool) -> float:
-	var low := minf(number(a), number(b))
-	var high := maxf(number(a), number(b))
-	if low == high:
-		return low
+	var na: float
+	var nb: float
+	if a is float and b is float:
+		na = 0.0 if is_nan(a) else a
+		nb = 0.0 if is_nan(b) else b
+	else:
+		na = number(a)
+		nb = number(b)
+	if na == nb:
+		return na
+	var low := minf(na, nb)
+	var high := maxf(na, nb)
 	if ints or (not floats and scratch_integer(a) and scratch_integer(b)):
 		return floorf(clock.random_unit() * ((high + 1.0) - low)) + low
 	return clock.random_unit() * (high - low) + low
@@ -846,15 +854,33 @@ func copy_actor_state(other) -> void:
 	_setup_complete = true
 
 static func utf16_length(text: String) -> int:
+	if text.is_empty():
+		return 0
 	return text.to_utf16_buffer().size() / 2
 
 static func letter_of(index: Variant, text: String) -> String:
-	var numeric := raw_number(index)
-	if not is_finite(numeric) or numeric < 1 or numeric > 9007199254740991.0:
+	var numeric: float = index if index is float else raw_number(index)
+	if not is_finite(numeric) or numeric < 1.0 or numeric > 9007199254740991.0:
 		return ""
 	var i := int(numeric) - 1
-	if i < 0:
+	var n := text.length()
+	if i < 0 or n == 0:
 		return ""
+	# Fast path for index 0 (first UTF-16 unit never depends on prior chars).
+	if i == 0:
+		if text.unicode_at(0) <= 0xffff:
+			return text[0]
+		push_error("Scratch UTF-16 lone surrogate cannot be represented by a Godot String")
+		return ""
+	# Fast path for index 1 on 1-char BMP strings (common in Scratch type-tag checks).
+	if i == 1 and n == 1:
+		if text.unicode_at(0) <= 0xffff:
+			return ""
+		push_error("Scratch UTF-16 lone surrogate cannot be represented by a Godot String")
+		return ""
+	# Fast path for BMP strings (no UTF-16 surrogate pairs): O(1) direct index.
+	if i < n and text.to_utf16_buffer().size() == n * 2:
+		return text[i]
 	for c in text:
 		if c.unicode_at(0) > 0xffff:
 			if i < 2:

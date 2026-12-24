@@ -48,7 +48,7 @@ async function emit(source, options: Record<string, any> = {}) {
   const files = new Map();
   const targets = ir.targets.slice().sort((a, b) => Number(b.stage) - Number(a.stage));
   const externallyObserved = liftMode === 'bones' ? analyzeObservability(targets) : new Set<string>();
-  const types = stateTypes(targets);
+  const types = stateTypes(targets, Boolean(readability.numericArguments && !options.probe));
   const reserved = new Set([...((await fs.readFile(path.join(__dirname,'../runtime/actor.gd'),'utf8')).matchAll(/^(?:static )?(?:func|var|const) (\w+)/gm))].map(m=>m[1]));
   const aliases=resolveNames(targets,options.names,reserved);
   const globals = bindings(targets[0],aliases.get(targets[0].name));
