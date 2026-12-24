@@ -10,15 +10,21 @@ class ScriptThread extends RefCounted:
 	var state := 0 # NEW 0, RUNNING 1, READY 2, TIME 3, JOIN 4, DONE 5, ASK 6
 	var stopped := false
 	var restarted := false
+	var is_sync := false
 	var deadline := 0
 	var waiting: Array = []
 	var fuel := 2000000
 
 var events = null
 var threads: Array = []
+var _thread_index: Dictionary = {}
 var executable_actors: Array = []
 var _reversed_actors: Array = []
 var _reversed_dirty := true
+var _bcast_dirty := true
+var _bcast_by_msg: Dictionary = {}
+var _poll_dirty := true
+var _poll_actors: Array = []
 var _scene_cache: Dictionary = {}
 var current_thread: ScriptThread
 var redraw_requested := false
@@ -65,25 +71,38 @@ func mark_redraw(force := false) -> void:
 	if force or renderer_semantics:
 		redraw_requested = true
 
-func enqueue(actor: Node, site: String, callback: Callable, restart: bool):
+func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sync := false):
+	var by_site: Variant = _thread_index.get(actor)
+	if by_site != null:
+		var idx: int = by_site.get(site, -1)
+		if idx >= 0 and idx < threads.size():
+			var previous: ScriptThread = threads[idx]
+			if previous.actor == actor and previous.site == site:
+				if not restart:
+					if previous.state != 5:
+						return null
+				else:
+					var job := ScriptThread.new()
+					job.actor = actor
+					job.site = site
+					job.callback = callback
+					job.is_sync = is_sync
+					previous.restarted = true
+					if previous != current_thread:
+						cancel_thread(previous)
+					threads[idx] = job
+					return job
 	var job := ScriptThread.new()
 	job.actor = actor
 	job.site = site
 	job.callback = callback
-	for i in threads.size():
-		var previous: ScriptThread = threads[i]
-		if previous.actor == actor and previous.site == site:
-			if not restart:
-				if previous.state != 5: return null
-				continue
-			# TW replaces the thread at its existing index. A self-restarting
-			# thread continues its current synchronous slice until it yields.
-			previous.restarted = true
-			if previous != current_thread:
-				cancel_thread(previous)
-			threads[i] = job
-			return job
+	job.is_sync = is_sync
+	var new_idx := threads.size()
 	threads.append(job)
+	if by_site == null:
+		by_site = {}
+		_thread_index[actor] = by_site
+	by_site[site] = new_idx
 	return job
 
 func _run_thread(job: ScriptThread) -> void:
@@ -114,19 +133,48 @@ func _step(job: ScriptThread) -> bool:
 	job.state = 1
 	job.fuel = 2000000
 	if old_state == 0:
-		_run_thread(job)
+		if job.is_sync:
+			job.callback.call(job)
+			job.state = 5
+			job.waiting.clear()
+		else:
+			_run_thread(job)
 	else:
 		job.wake.emit()
 	current_thread = null
 	return true
 
+func _rebuild_bcast() -> void:
+	_bcast_by_msg.clear()
+	for i in range(executable_actors.size() - 1, -1, -1):
+		var actor = executable_actors[i]
+		var keys: Array = actor.get_broadcast_keys()
+		for k in keys:
+			var arr = _bcast_by_msg.get(k)
+			if arr == null:
+				_bcast_by_msg[k] = [actor]
+			else:
+				arr.append(actor)
+	_bcast_dirty = false
+
+func _rebuild_poll() -> void:
+	_poll_actors.clear()
+	for i in range(executable_actors.size() - 1, -1, -1):
+		var actor = executable_actors[i]
+		if actor.has_poll_hats():
+			_poll_actors.append(actor)
+	_poll_dirty = false
+
 func run_frame() -> void:
 	process_test_answers()
 	redraw_requested = false
-	edge_polling = true
-	for actor in _reverse_actors():
-		actor.poll_hats()
-	edge_polling = false
+	if _poll_dirty:
+		_rebuild_poll()
+	if not _poll_actors.is_empty():
+		edge_polling = true
+		for actor in _poll_actors:
+			actor.poll_hats()
+		edge_polling = false
 	var started := Time.get_ticks_usec()
 	work_started = started
 	var rounds := 0
@@ -147,12 +195,22 @@ func run_frame() -> void:
 				if active(orphan):
 					cancel_thread(orphan)
 		var write := 0
-		for read_idx in threads.size():
+		var n_threads := threads.size()
+		for read_idx in n_threads:
 			var job: ScriptThread = threads[read_idx]
 			if active(job):
-				threads[write] = job
+				if write != read_idx:
+					threads[write] = job
+					var by_site: Variant = _thread_index.get(job.actor)
+					if by_site != null and by_site.get(job.site, -1) == read_idx:
+						by_site[job.site] = write
 				write += 1
-		threads.resize(write)
+			else:
+				var by_site: Variant = _thread_index.get(job.actor)
+				if by_site != null and by_site.get(job.site, -1) == read_idx:
+					by_site.erase(job.site)
+		if write != n_threads:
+			threads.resize(write)
 		rounds += 1
 		if not stepped or redraw_requested or Time.get_ticks_usec() - started >= 750000.0 / Engine.physics_ticks_per_second or rounds >= 10000:
 			break
@@ -223,6 +281,7 @@ func stop_all(job: ScriptThread) -> void:
 	job.stopped = true
 	cancel_thread(job)
 	threads = []
+	_thread_index.clear()
 	for actor in actors.duplicate():
 		if actor.is_clone:
 			remove_clone(actor, null)
@@ -241,10 +300,13 @@ func broadcast_message(message: String) -> Array:
 func _dispatch_broadcast(jobs: Array, message: String) -> void:
 	# Signal callbacks never execute the user handlers immediately. Ordered
 	# enqueuing preserves front/back layer order, clone and restart behavior.
-	for actor in _reverse_actors():
-		var added: Array = actor.broadcast_hat(message)
-		if not added.is_empty():
-			jobs.append_array(added)
+	if _bcast_dirty:
+		_rebuild_bcast()
+	var targets = _bcast_by_msg.get(message)
+	if targets == null:
+		return
+	for actor in targets:
+		actor.enqueue_broadcast(message, jobs)
 
 func trigger_key(key: String) -> void:
 	for actor in _reverse_actors():
@@ -284,7 +346,7 @@ func create_clone(requester: Node, target_name: String) -> void:
 	copy.initialize()
 	copy.clone_from(source)
 	copy.is_clone = true
-	_sync_layers()
+	_sync_layers(copy)
 	copy.clone_hat()
 	mark_redraw()
 
@@ -294,18 +356,23 @@ func remove_clone(actor: Node, job) -> void:
 	if job:
 		job.stopped = true
 	stop_others(actor)
+	_thread_index.erase(actor)
 	actors.erase(actor)
 	executable_actors.erase(actor)
 	clone_count -= 1
 	actor.hide()
 	actor.stop_audio()
 	actor.queue_free()
-	_sync_layers()
+	_sync_layers(actor)
 	mark_redraw()
 
-func _sync_layers() -> void:
+func _sync_layers(changed_actor = null) -> void:
 	_layers_dirty = true
 	_reversed_dirty = true
+	if changed_actor == null or not changed_actor.get_broadcast_keys().is_empty():
+		_bcast_dirty = true
+	if changed_actor == null or changed_actor.has_poll_hats():
+		_poll_dirty = true
 
 func flush_layers() -> void:
 	if not _layers_dirty:
@@ -338,7 +405,7 @@ func move_layer(actor, front: bool) -> void:
 			return
 		executable_actors.erase(actor)
 		executable_actors.insert(1, actor)
-	_sync_layers()
+	_sync_layers(actor)
 	mark_redraw()
 
 func move_layers(actor, count: float) -> void:
@@ -347,7 +414,7 @@ func move_layers(actor, count: float) -> void:
 	var previous := executable_actors.find(actor)
 	executable_actors.erase(actor)
 	executable_actors.insert(clampi(previous+int(count),1,executable_actors.size()),actor)
-	_sync_layers()
+	_sync_layers(actor)
 	mark_redraw()
 
 func warp_stuck() -> bool:
@@ -380,10 +447,11 @@ func switch_backdrop(value: Variant) -> Array:
 	return backdrop_changed(stage.outfits[stage.costume][4])
 
 func is_site_active(actor: Node, site: String) -> bool:
-	for job in threads:
-		if job.actor == actor and job.site == site and active(job):
-			return true
-	return false
+	var by_site: Variant = _thread_index.get(actor)
+	if by_site == null:
+		return false
+	var idx: int = by_site.get(site, -1)
+	return idx >= 0 and idx < threads.size() and active(threads[idx])
 
 # Shared Scratch answer reporter and ordered ASK queue; UI and deterministic
 # test answers enter through the same submit function.

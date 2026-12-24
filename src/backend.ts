@@ -1565,12 +1565,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     lines.push('    push_error("Unknown synchronous procedure: " + variant)');
   }
   const monitorGlue = readability.formatData ? lines.splice(glueStart) : [];
+  const syncHatFns = new Set<string>();
   for (const s of [...t.scripts, ...procs.values()]) {
     tempFloat.clear();
     knownFloatVars.clear();
     owner = s;
     exprEmit = null;
     current = s.id;
+    const scriptBodyStart = lines.length;
     let fn = s.fn;
     let edgePredicate = null;
     if (!s.variant) {
@@ -1690,6 +1692,9 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     activeTrigCache = null;
     if (probe) capture(s.variant ? 'exit' : 'done');
     if (s.variant && !commands.has(s.variant)) lines.push('    return ""');
+    if (!s.variant && !lines.slice(scriptBodyStart).some((l) => /\bawait\b/.test(l))) {
+      syncHatFns.add(fn);
+    }
   }
   // Emit lifted position-only (__pos) and segment-direct (__seg) procedure
   // variants on demand, each guarded by a runtime renderer_fencing fallback.
@@ -1835,7 +1840,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   if (monitorGlue.length) lines.push('', '# Runtime variable lookup, monitors and snapshots', ...monitorGlue);
   if (readability.sourceMap) lines.push('', '# Runtime event registration and clone plumbing');
   const callHat = (site,fn,restart) => scheduled ?
-    `clock.enqueue(self, ${quote(site)}, ${broadcasts?fn:`Callable(self,${quote(fn)})`}, ${restart})` : `${fn}()`;
+    `clock.enqueue(self, ${quote(site)}, ${broadcasts?fn:`Callable(self,${quote(fn)})`}, ${restart}${syncHatFns.has(fn) ? ', true' : ''})` : `${fn}()`;
   lines.push('', 'func green_flag() -> void:',
     ...(flags.length ? flags.map(([site,fn])=>'    '+callHat(site,fn,true)) : ['    pass']), '');
   lines.push('func key_hat(key: String) -> void:');
@@ -1857,6 +1862,17 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         if (!list) { list = []; grouped.set(key, list); }
         list.push([site, fn]);
       }
+      if (kind === 'broadcast') {
+        lines.push(`func get_broadcast_keys() -> Array:`, `    return [${[...grouped.keys()].map((k) => literal(k)).join(', ')}]`, '');
+        lines.push(`func enqueue_broadcast(message: String, jobs: Array) -> void:`, '    match message:');
+        for (const [key, list] of grouped) {
+          lines.push(`        ${literal(key)}:`, '            var job: Variant');
+          for (const [site, fn] of list) {
+            lines.push(`            job = ${callHat(site,fn,true)}`, '            if job != null: jobs.append(job)');
+          }
+        }
+        lines.push('');
+      }
       lines.push(`func ${kind}_hat(message: String) -> Array:`, '    match message:');
       for (const [key, list] of grouped) {
         lines.push(`        ${literal(key)}:`, '            var jobs: Array = []', '            var job: Variant');
@@ -1866,6 +1882,9 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         lines.push('            return jobs');
       }
       lines.push('    return []', '');
+    }
+    if (edgeHats.length) {
+      lines.push('func has_poll_hats() -> bool:', '    return true', '');
     }
     lines.push('func poll_hats() -> void:');
     for(const [site,fn,condition] of edgeHats){

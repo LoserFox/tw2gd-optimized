@@ -618,6 +618,17 @@ func stop_audio() -> void:
 func set_sound_volume(value: float, relative: bool) -> void:
 	_ensure_audio().set_volume(value, relative)
 
+func get_broadcast_keys() -> Array:
+	return []
+
+func has_poll_hats() -> bool:
+	return false
+
+func enqueue_broadcast(message: String, jobs: Array) -> void:
+	var added: Array = call("broadcast_hat", message)
+	if not added.is_empty():
+		jobs.append_array(added)
+
 # Scratch math, list, string and sensing utilities.
 static func raw_number(value: Variant) -> float: return sMath.raw_number(value)
 static func number(value: Variant) -> float: return sMath.number(value)
