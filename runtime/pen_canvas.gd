@@ -43,6 +43,10 @@ const CPU_TILE := 32
 var cpu_pending: Dictionary = {}
 var stage_width := 480
 var stage_height := 360
+const ANALYTIC_MAX_OPS := 4096
+var analytic_enabled := false
+var analytic_valid := true
+var analytic_flushed: Array = []
 const EFFECT_SHADER = preload("res://compat/effects.gdshader")
 const BATCH_SHADER = preload("res://compat/pen_batch.gdshader")
 const EFFECT_UNIFORMS := ["hue_shift", "fisheye", "whirl", "pixelate", "mosaic", "brightness", "ghost"]
@@ -137,6 +141,7 @@ class StampSnapshot extends RefCounted:
 func _ready() -> void:
 	stage_width=get_parent().stage_width
 	stage_height=get_parent().stage_height
+	analytic_enabled = get_parent().get("analytic_collision") == true
 	headless = DisplayServer.get_name() == "headless"
 	# Only maintain the GDScript CPU rasterizer in headless mode; windowed runs
 	# render on the GPU and read back the cached surface on demand.
@@ -288,6 +293,8 @@ func _acquire_shader_material() -> ShaderMaterial:
 func clear_ink() -> void:
 	has_ink = false
 	_invalidate_gpu_cache()
+	analytic_flushed.clear()
+	analytic_valid = true
 	if cpu_ink:
 		cpu_ink.fill(Color(0,0,0,0))
 	cpu_pending.clear()
@@ -310,6 +317,12 @@ func stroke(start: Vector2, finish: Vector2, diameter: float, ink: Color) -> voi
 		trace_events.append(["stroke", start.x, -start.y, finish.x, -finish.y, diameter, ink.r, ink.g, ink.b, ink.a])
 	if not headless:
 		pending.append([0, start + origin, finish + origin, diameter, ink])
+	elif analytic_enabled and analytic_valid:
+		if analytic_flushed.size() >= ANALYTIC_MAX_OPS:
+			analytic_valid = false
+			analytic_flushed.clear()
+		else:
+			analytic_flushed.append([0, start + origin, finish + origin, diameter, ink])
 
 func draw_segment(start: Vector2, finish: Vector2, diameter: float, ink: Color) -> void:
 	stroke(start, finish, diameter, ink)
@@ -347,7 +360,7 @@ func stamp(actor: Node2D) -> void:
 		queue_cpu(snapshot,Collision.query_bounds(snapshot).grow_individual(0,0,1,1))
 	if trace_enabled:
 		trace_events.append(["stamp", actor.name, actor.position.x, actor.position.y])
-	if not headless:
+	if not headless or (analytic_enabled and analytic_valid):
 		var eff: Dictionary = actor.effects
 		var ghost_alpha := 1.0 - clampf(eff.ghost, 0.0, 100.0) / 100.0
 		if ghost_alpha <= 0.0:
@@ -358,10 +371,17 @@ func stamp(actor: Node2D) -> void:
 		if need_shader:
 			var logical_size := tex.get_size() / float(actor.outfits[actor.costume][3])
 			shader_params = [eff.color, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, eff.brightness, eff.ghost, logical_size]
-		pending.append([
+		var cmd := [
 			1, tex, actor.transform, actor.offset, actor.centered,
 			actor.flip_h, actor.flip_v, ghost_alpha, shader_params
-		])
+		]
+		if not headless:
+			pending.append(cmd)
+		elif analytic_flushed.size() >= ANALYTIC_MAX_OPS:
+			analytic_valid = false
+			analytic_flushed.clear()
+		else:
+			analytic_flushed.append(cmd)
 
 func _batch_reset() -> void:
 	b_pts.clear()
@@ -576,6 +596,12 @@ func _build_draw_list() -> void:
 	if param_dirty:
 		param_texture.update(param_image)
 		param_dirty = false
+	if analytic_enabled and analytic_valid:
+		if analytic_flushed.size() + pending.size() > ANALYTIC_MAX_OPS:
+			analytic_valid = false
+			analytic_flushed.clear()
+		else:
+			analytic_flushed.append_array(pending)
 	pending.clear()
 
 func _process(_delta: float) -> void:

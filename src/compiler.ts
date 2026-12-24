@@ -39,6 +39,8 @@ async function emit(source, options: Record<string, any> = {}) {
   const profile = resolveProfile(options);
   const liftMode = options.lift || 'off';
   if (!['off', 'bones'].includes(liftMode)) throw Error('Invalid lift mode: ' + liftMode);
+  const collisionMode = options.collision || 'off';
+  if (!['off', 'analytic'].includes(collisionMode)) throw Error('Invalid collision mode: ' + collisionMode);
   const operators=operatorSettings(options,source.sourceHash);
   const readability = resolveReadability(options.readability);
   const sourceMap = {format:"tw2gd/source-map-1",readability,actors:[]};
@@ -239,6 +241,7 @@ async function emit(source, options: Record<string, any> = {}) {
     files.set('compat/main.gd',files.get('compat/main.gd').toString().replace('const INPUT_ACTIONS := {}','const INPUT_ACTIONS := '+JSON.stringify(Object.fromEntries([...inputs].map(([key,row])=>[key,row.action])))));
   }
   if (collisionPen) files.set('compat/main.gd',files.get('compat/main.gd').toString().replace('var collision_pen_pixels := false','var collision_pen_pixels := true'));
+  if (collisionMode === 'analytic') files.set('compat/main.gd',files.get('compat/main.gd').toString().replace('var analytic_collision := false','var analytic_collision := true'));
   if (collisionPen && usesOpcode(ir.targets, op => op.startsWith('pen.'))) {
     files.set('project.godot', files.get('project.godot') + '\n[tw2gd]\nlimit_catch_up=true\n');
   }

@@ -375,7 +375,7 @@ func _process(_delta: float) -> bool:
   // Must run with GPU OpenGL (not --headless) so SubViewport pen rendering is active.
   const godotExe = process.env.GODOT || 'godot';
   const stdout = await new Promise<string>((resolve, reject) => {
-    const child = spawn(godotExe, ['--path', out, '--script', path.join(out, 'lift_px.gd')], {
+    const child = spawn(godotExe, ['--audio-driver', 'Dummy', '--path', out, '--script', path.join(out, 'lift_px.gd')], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const timer = setTimeout(() => {

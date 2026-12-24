@@ -9,6 +9,9 @@ static var _bitmap_order: Array[int] = []
 static var _used_rect_cache: Dictionary = {}
 static var _poly_cache: Dictionary = {}
 static var _shape_cache: Dictionary = {}
+static var _tex_summary_cache: Dictionary = {}
+const ANALYTIC_MAX_TEX_PIXELS := 262144
+const ANALYTIC_MARGIN := 1.25
 
 static func _touch_cache(key: int) -> void:
 	_bitmap_order.erase(key)
@@ -507,6 +510,545 @@ static func touching_color(actor, target_value: Variant, mask_value: Variant = n
 static func color_key(r: int, g: int, b: int) -> int:
 	return ((r & 248) << 16) | ((g & 248) << 8) | (b & 240)
 
+static func _tex_color_summary(tex: Texture2D) -> Dictionary:
+	if tex == null:
+		return { "ok": false }
+	var tid: int = tex.get_instance_id()
+	if _tex_summary_cache.has(tid):
+		return _tex_summary_cache[tid]
+	var sz := tex.get_size()
+	if sz.x <= 0.0 or sz.y <= 0.0 or int(sz.x) * int(sz.y) > ANALYTIC_MAX_TEX_PIXELS:
+		var large := { "ok": false, "large": true }
+		_tex_summary_cache[tid] = large
+		return large
+	var img := tex.get_image()
+	if img == null or img.is_empty():
+		var empty_s := { "ok": false }
+		_tex_summary_cache[tid] = empty_s
+		return empty_s
+	if img.is_compressed():
+		img.decompress()
+	if img.get_format() != Image.FORMAT_RGBA8:
+		img.convert(Image.FORMAT_RGBA8)
+	var data := img.get_data()
+	var n := data.size()
+	var exact_keys: Dictionary = {}
+	var palette_seen: Dictionary = {}
+	var palette: Array[Vector3i] = []
+	var small_palette := true
+	var all_opaque := true
+	var has_semi_alpha := false
+	var min_r := 255; var max_r := 0
+	var min_g := 255; var max_g := 0
+	var min_b := 255; var max_b := 0
+	var i := 0
+	while i < n:
+		var r := data[i]
+		var g := data[i + 1]
+		var b := data[i + 2]
+		var a := data[i + 3]
+		i += 4
+		if a == 0:
+			all_opaque = false
+			continue
+		if a < 255:
+			all_opaque = false
+			has_semi_alpha = true
+		exact_keys[color_key(r, g, b)] = true
+		if r < min_r: min_r = r
+		if r > max_r: max_r = r
+		if g < min_g: min_g = g
+		if g > max_g: max_g = g
+		if b < min_b: min_b = b
+		if b > max_b: max_b = b
+		if small_palette:
+			var rgb_id := (r << 16) | (g << 8) | b
+			if not palette_seen.has(rgb_id):
+				if palette.size() >= 32:
+					small_palette = false
+					palette.clear()
+				else:
+					palette_seen[rgb_id] = true
+					palette.append(Vector3i(r, g, b))
+	var summary := {
+		"ok": true,
+		"exact_keys": exact_keys,
+		"palette": palette,
+		"small_palette": small_palette,
+		"all_opaque": all_opaque,
+		"has_semi_alpha": has_semi_alpha,
+		"used_rect": Rect2(img.get_used_rect()),
+		"min_r": min_r, "max_r": max_r,
+		"min_g": min_g, "max_g": max_g,
+		"min_b": min_b, "max_b": max_b,
+	}
+	_tex_summary_cache[tid] = summary
+	return summary
+
+static func _color_matches_any_with_tol(r: int, g: int, b: int, target_rgbs: Array[Vector3i], tol: int) -> bool:
+	for t in target_rgbs:
+		var tr_lo := t.x & 248
+		var tr_hi := tr_lo + 7
+		var tg_lo := t.y & 248
+		var tg_hi := tg_lo + 7
+		var tb_lo := t.z & 240
+		var tb_hi := tb_lo + 15
+		if r + tol >= tr_lo and r - tol <= tr_hi and g + tol >= tg_lo and g - tol <= tg_hi and b + tol >= tb_lo and b - tol <= tb_hi:
+			return true
+	return false
+
+static func _tex_can_match(summary: Dictionary, color_eff: float, brightness_eff: float, target_keys: Dictionary, target_rgbs: Array[Vector3i]) -> bool:
+	if not summary.get("ok", false) or summary.get("has_semi_alpha", true):
+		return true
+	var exact: Dictionary = summary.exact_keys
+	if exact.is_empty():
+		return false
+	if color_eff == 0.0 and brightness_eff == 0.0:
+		for k in target_keys.keys():
+			if exact.has(k):
+				return true
+		return false
+	if summary.small_palette:
+		var bright := clampf(brightness_eff, -100.0, 100.0) * 2.55
+		for c in summary.palette:
+			var straight := Color8(c.x, c.y, c.z)
+			if color_eff != 0.0:
+				var h := straight.h
+				var s := straight.s
+				var v := straight.v
+				if v < 0.055:
+					h = 0.0; s = 1.0; v = 0.055
+				elif s < 0.09:
+					h = 0.0; s = 0.09
+				straight = Color.from_hsv(fposmod(h + color_eff / 200.0, 1.0), s, v)
+			var rr := byte(straight.r8 + bright)
+			var gg := byte(straight.g8 + bright)
+			var bb := byte(straight.b8 + bright)
+			if _color_matches_any_with_tol(rr, gg, bb, target_rgbs, 2):
+				return true
+		return false
+	if color_eff == 0.0:
+		var bright2 := clampf(brightness_eff, -100.0, 100.0) * 2.55
+		var lo_r := byte(summary.min_r + bright2) - 2
+		var hi_r := byte(summary.max_r + bright2) + 2
+		var lo_g := byte(summary.min_g + bright2) - 2
+		var hi_g := byte(summary.max_g + bright2) + 2
+		var lo_b := byte(summary.min_b + bright2) - 2
+		var hi_b := byte(summary.max_b + bright2) + 2
+		for t in target_rgbs:
+			var tr_lo := t.x & 248; var tr_hi := tr_lo + 7
+			var tg_lo := t.y & 248; var tg_hi := tg_lo + 7
+			var tb_lo := t.z & 240; var tb_hi := tb_lo + 15
+			if hi_r >= tr_lo and lo_r <= tr_hi and hi_g >= tg_lo and lo_g <= tg_hi and hi_b >= tb_lo and lo_b <= tb_hi:
+				return true
+		return false
+	return true
+
+static func _record_analytic_fallback(clock, reason: String) -> void:
+	if clock == null:
+		return
+	clock.analytic_fallbacks += 1
+	var reasons: Dictionary = clock.analytic_fallback_reasons
+	reasons[reason] = int(reasons.get(reason, 0)) + 1
+
+# Signed distance from pixel center `pt` to a Pen stroke (p0 -> p1, radius r):
+# negative = strictly inside, positive = strictly outside.
+static func _stroke_signed_distance(p0: Vector2, p1: Vector2, r: float, is_aligned: bool, is_dot: bool, pt: Vector2, use_capsule: bool) -> float:
+	if is_dot:
+		return pt.distance_to(p0) - r
+	if is_aligned:
+		var x_lo := minf(p0.x, p1.x) - r
+		var x_hi := maxf(p0.x, p1.x) + r
+		var y_lo := minf(p0.y, p1.y) - r
+		var y_hi := maxf(p0.y, p1.y) + r
+		var dx := maxf(x_lo - pt.x, pt.x - x_hi)
+		var dy := maxf(y_lo - pt.y, pt.y - y_hi)
+		if dx <= 0.0 and dy <= 0.0:
+			return maxf(dx, dy)
+		return Vector2(maxf(dx, 0.0), maxf(dy, 0.0)).length()
+	var delta := p1 - p0
+	var len_sq := delta.length_squared()
+	if len_sq <= 1e-12:
+		return pt.distance_to(p0) - r
+	if use_capsule:
+		var t := clampf((pt - p0).dot(delta) / len_sq, 0.0, 1.0)
+		return pt.distance_to(p0 + delta * t) - r
+	# Match GPU _batch_stroke oriented butt-capped quad.
+	var seg_len := sqrt(len_sq)
+	var inv_len := 1.0 / seg_len
+	var ux := delta.x * inv_len
+	var uy := delta.y * inv_len
+	var rx := pt.x - p0.x
+	var ry := pt.y - p0.y
+	var along := rx * ux + ry * uy
+	var perp := absf(-rx * uy + ry * ux)
+	var d_along := maxf(-along, along - seg_len)
+	var d_perp := perp - r
+	if d_along <= 0.0 and d_perp <= 0.0:
+		return maxf(d_along, d_perp)
+	return Vector2(maxf(d_along, 0.0), maxf(d_perp, 0.0)).length()
+
+static func _ink_quant_uncertain(ink: Color) -> bool:
+	var rf := clampf(ink.r * 255.0, 0.0, 255.0)
+	var gf := clampf(ink.g * 255.0, 0.0, 255.0)
+	var bf := clampf(ink.b * 255.0, 0.0, 255.0)
+	var r8 := roundi(rf)
+	var g8 := roundi(gf)
+	var b8 := roundi(bf)
+	return (
+		((r8 & 7) == 0 or (r8 & 7) == 7) and absf(rf - roundf(rf)) > 0.35
+	) or (
+		((g8 & 7) == 0 or (g8 & 7) == 7) and absf(gf - roundf(gf)) > 0.35
+	) or (
+		((b8 & 15) == 0 or (b8 & 15) == 15) and absf(bf - roundf(bf)) > 0.35
+	)
+
+static func _stamp_aabb_intersects(tex: Texture2D, xf: Transform2D, off: Vector2, centered: bool, flip_h: bool, flip_v: bool, is_warp: bool, summary: Dictionary, own_x0: float, own_y0: float, own_x1: float, own_y1: float) -> bool:
+	var tex_size := tex.get_size()
+	var pos := (-tex_size * 0.5 + off) if centered else off
+	var rx0 := pos.x
+	var ry0 := pos.y
+	var rx1 := pos.x + tex_size.x
+	var ry1 := pos.y + tex_size.y
+	if not is_warp and not flip_h and not flip_v and bool(summary.get("ok", false)):
+		var ur: Rect2 = summary.used_rect
+		if not ur.has_area():
+			return false
+		rx0 = pos.x + ur.position.x
+		ry0 = pos.y + ur.position.y
+		rx1 = pos.x + ur.end.x
+		ry1 = pos.y + ur.end.y
+	var c0 := xf * Vector2(rx0, ry0)
+	var c1 := xf * Vector2(rx1, ry0)
+	var c2 := xf * Vector2(rx1, ry1)
+	var c3 := xf * Vector2(rx0, ry1)
+	var min_x := minf(minf(c0.x, c1.x), minf(c2.x, c3.x)) - 2.0
+	var max_x := maxf(maxf(c0.x, c1.x), maxf(c2.x, c3.x)) + 2.0
+	if max_x < own_x0 or min_x > own_x1:
+		return false
+	var min_y := minf(minf(c0.y, c1.y), minf(c2.y, c3.y)) - 2.0
+	var max_y := maxf(maxf(c0.y, c1.y), maxf(c2.y, c3.y)) + 2.0
+	return not (max_y < own_y0 or min_y > own_y1)
+
+static func _stage_region_can_match(stage, own: Rect2, pen, target_rgbs: Array[Vector3i]) -> bool:
+	var x0 := maxi(0, int(own.position.x) - 1)
+	var y0 := maxi(0, int(own.position.y) - 1)
+	var x1 := mini(pen.stage_width - 1, int(own.end.x) + 1)
+	var y1 := mini(pen.stage_height - 1, int(own.end.y) + 1)
+	for y in range(y0, y1 + 1):
+		for x in range(x0, x1 + 1):
+			var sp := sample(stage, Vector2(x, y))
+			var br := sp.x
+			var bg := sp.y
+			var bb := sp.z
+			if sp.w < 255:
+				var left := 1.0 - sp.w / 255.0
+				br = byte(br + 255.0 * left)
+				bg = byte(bg + 255.0 * left)
+				bb = byte(bb + 255.0 * left)
+			if _color_matches_any_with_tol(br, bg, bb, target_rgbs, 2):
+				return true
+	return false
+
+static func _merge_occl_rect(occl_rects: Array, sx0: float, sy0: float, sx1: float, sy1: float, own_x0: float, own_y0: float, own_x1: float, own_y1: float) -> void:
+	var merged := false
+	for r in occl_rects:
+		# Vertical stack of horizontal opaque strips (e.g. battle-box fill).
+		if maxf(r[0], sx0) <= own_x0 - 2.0 and minf(r[2], sx1) >= own_x1 + 2.0:
+			if sy0 <= r[3] - 0.5 and sy1 >= r[1] + 0.5:
+				r[0] = maxf(r[0], sx0)
+				r[2] = minf(r[2], sx1)
+				r[1] = minf(r[1], sy0)
+				r[3] = maxf(r[3], sy1)
+				merged = true
+				break
+		# Horizontal stack of vertical opaque strips.
+		if maxf(r[1], sy0) <= own_y0 - 2.0 and minf(r[3], sy1) >= own_y1 + 2.0:
+			if sx0 <= r[2] - 0.5 and sx1 >= r[0] + 0.5:
+				r[1] = maxf(r[1], sy0)
+				r[3] = minf(r[3], sy1)
+				r[0] = minf(r[0], sx0)
+				r[2] = maxf(r[2], sx1)
+				merged = true
+				break
+	if not merged:
+		occl_rects.append([sx0, sy0, sx1, sy1])
+		return
+	# Collapse any newly overlapping pair in occl_rects.
+	var changed := true
+	while changed and occl_rects.size() > 1:
+		changed = false
+		for i in range(occl_rects.size()):
+			var a: Array = occl_rects[i]
+			for j in range(i + 1, occl_rects.size()):
+				var b: Array = occl_rects[j]
+				if maxf(a[0], b[0]) <= own_x0 - 2.0 and minf(a[2], b[2]) >= own_x1 + 2.0 and b[1] <= a[3] - 0.5 and b[3] >= a[1] + 0.5:
+					a[0] = maxf(a[0], b[0]); a[2] = minf(a[2], b[2])
+					a[1] = minf(a[1], b[1]); a[3] = maxf(a[3], b[3])
+					occl_rects.remove_at(j)
+					changed = true
+					break
+				if maxf(a[1], b[1]) <= own_y0 - 2.0 and minf(a[3], b[3]) >= own_y1 + 2.0 and b[0] <= a[2] - 0.5 and b[2] >= a[0] + 0.5:
+					a[1] = maxf(a[1], b[1]); a[3] = minf(a[3], b[3])
+					a[0] = minf(a[0], b[0]); a[2] = maxf(a[2], b[2])
+					occl_rects.remove_at(j)
+					changed = true
+					break
+			if changed:
+				break
+
+# Returns Array[bool] on exact analytic resolution, or null to fall back to pixel sensing.
+static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own: Rect2, candidates: Array, pen, has_pen_ink: bool) -> Variant:
+	var clock = actor.clock
+	if has_mask:
+		_record_analytic_fallback(clock, "color_mask")
+		return null
+	if _has_warp_effects(actor):
+		_record_analytic_fallback(clock, "actor_warp")
+		return null
+	if pen == null or not pen.analytic_enabled or not pen.analytic_valid:
+		_record_analytic_fallback(clock, "pen_invalid")
+		return null
+	if own.position.x < 0.0 or own.position.y < 0.0 or own.end.x >= float(pen.stage_width) or own.end.y >= float(pen.stage_height):
+		_record_analytic_fallback(clock, "out_of_stage")
+		return null
+	if own.size.x > 64.0 or own.size.y > 64.0:
+		_record_analytic_fallback(clock, "large_actor")
+		return null
+	# Reject any non-stage visible sprite candidate overlapping own.
+	var stage_actor = null
+	for other in candidates:
+		if other == null:
+			continue
+		if other == actor.stage:
+			stage_actor = other
+		else:
+			_record_analytic_fallback(clock, "sprite_candidate")
+			return null
+	# Parse target colors once.
+	var target_keys_list: Array[int] = []
+	var target_rgbs: Array[Vector3i] = []
+	var target_key_set: Dictionary = {}
+	for value in targets:
+		var c := rgb(value)
+		var k := color_key(c.x, c.y, c.z)
+		target_keys_list.append(k)
+		target_rgbs.append(c)
+		target_key_set[k] = true
+	var white_key := color_key(255, 255, 255)
+	var results: Array[bool] = []
+	results.resize(targets.size())
+	results.fill(false)
+	# Collect the actor's opaque pixel centers inside `own`.
+	var actor_pts: Array[Vector2] = []
+	for y in range(int(own.position.y), int(own.end.y) + 1):
+		for x in range(int(own.position.x), int(own.end.x) + 1):
+			if alpha_touch(actor, Vector2(x, y)):
+				actor_pts.append(Vector2(x + 0.5, y + 0.5))
+	if actor_pts.is_empty():
+		clock.analytic_hits += 1
+		return results
+	var pt_count := actor_pts.size()
+	var covered := PackedByteArray()
+	covered.resize(pt_count)
+	var uncertain_occl := PackedByteArray()
+	uncertain_occl.resize(pt_count)
+	var uncovered_count := pt_count
+	var remaining_keys := target_key_set.duplicate()
+	var matched_keys: Dictionary = {}
+	var ambiguous_keys: Dictionary = {}
+	# Single-pass front-to-back Pen scan directly over pending + flushed lists (zero recording overhead).
+	if has_pen_ink:
+		var own_x0 := own.position.x
+		var own_y0 := own.position.y
+		var own_x1 := own.end.x + 1.0
+		var own_y1 := own.end.y + 1.0
+		var use_capsule: bool = pen.headless
+		var has_stamp_in_front := false
+		var occl_rects: Array = []
+		var lists: Array = [pen.pending, pen.analytic_flushed]
+		for list_ops in lists:
+			if remaining_keys.is_empty() or uncovered_count <= 0:
+				break
+			var ops: Array = list_ops
+			for idx in range(ops.size() - 1, -1, -1):
+				if remaining_keys.is_empty() or uncovered_count <= 0:
+					break
+				var cmd: Array = ops[idx]
+				var kind: int = cmd[0]
+				if kind == 1:
+					var tex: Texture2D = cmd[1]
+					var xf: Transform2D = cmd[2]
+					var off: Vector2 = cmd[3]
+					var centered: bool = cmd[4]
+					var flip_h: bool = cmd[5]
+					var flip_v: bool = cmd[6]
+					var ghost_alpha: float = cmd[7]
+					var params: Array = cmd[8]
+					var is_warp: bool = not params.is_empty() and (
+						params[1] != 0.0 or params[2] != 0.0 or params[3] != 0.0 or params[4] != 0.0
+					)
+					var sp_sum := _tex_color_summary(tex)
+					if not _stamp_aabb_intersects(tex, xf, off, centered, flip_h, flip_v, is_warp, sp_sum, own_x0, own_y0, own_x1, own_y1):
+						continue
+					if is_warp:
+						_record_analytic_fallback(clock, "stamp_warp")
+						return null
+					if ghost_alpha < 0.9999:
+						_record_analytic_fallback(clock, "translucent_stamp")
+						return null
+					if not bool(sp_sum.get("ok", false)) or bool(sp_sum.get("has_semi_alpha", true)):
+						_record_analytic_fallback(clock, "translucent_stamp")
+						return null
+					var col_eff: float = float(params[0]) if not params.is_empty() else 0.0
+					var bri_eff: float = float(params[5]) if not params.is_empty() else 0.0
+					if _tex_can_match(sp_sum, col_eff, bri_eff, remaining_keys, target_rgbs):
+						_record_analytic_fallback(clock, "stamp_target_color")
+						return null
+					has_stamp_in_front = true
+					continue
+				# Stroke (kind == 0) or batched segments (kind == 2).
+				var diam: float = cmd[3] if kind == 0 else cmd[2]
+				var ink: Color = cmd[4] if kind == 0 else cmd[3]
+				var op_radius := diam * 0.5
+				var pad := op_radius + 2.0
+				var seg_count := 1
+				var segs: PackedVector2Array
+				if kind == 2:
+					segs = cmd[1]
+					seg_count = segs.size() >> 1
+				var color_parsed := false
+				var k := 0
+				var is_target := false
+				for s_idx in range(seg_count - 1, -1, -1):
+					if remaining_keys.is_empty() or uncovered_count <= 0:
+						break
+					var p0: Vector2 = cmd[1] if kind == 0 else segs[s_idx * 2]
+					var p1: Vector2 = cmd[2] if kind == 0 else segs[s_idx * 2 + 1]
+					if maxf(p0.x, p1.x) + pad < own_x0 or minf(p0.x, p1.x) - pad > own_x1 or maxf(p0.y, p1.y) + pad < own_y0 or minf(p0.y, p1.y) - pad > own_y1:
+						continue
+					if not color_parsed:
+						color_parsed = true
+						if roundi(clampf(ink.a * 255.0, 0.0, 255.0)) != 255:
+							_record_analytic_fallback(clock, "translucent_stroke")
+							return null
+						if _ink_quant_uncertain(ink):
+							_record_analytic_fallback(clock, "color_quant")
+							return null
+						k = color_key(roundi(clampf(ink.r * 255.0, 0.0, 255.0)), roundi(clampf(ink.g * 255.0, 0.0, 255.0)), roundi(clampf(ink.b * 255.0, 0.0, 255.0)))
+						is_target = remaining_keys.has(k)
+					else:
+						is_target = remaining_keys.has(k)
+					var is_dot_op := p0.is_equal_approx(p1)
+					var is_aligned_op := (not is_dot_op) and (p0.y == p1.y or p0.x == p1.x)
+					var margin: float = maxf(ANALYTIC_MARGIN, op_radius * 0.02 + 1.0) if is_dot_op else ANALYTIC_MARGIN
+					if is_target:
+						var hit_target := false
+						for p in pt_count:
+							if covered[p] != 0:
+								continue
+							var sd := _stroke_signed_distance(p0, p1, op_radius, is_aligned_op, is_dot_op, actor_pts[p], use_capsule)
+							if sd < -margin:
+								if has_stamp_in_front:
+									_record_analytic_fallback(clock, "occluded_by_stamp")
+									return null
+								if uncertain_occl[p] != 0:
+									_record_analytic_fallback(clock, "occluded_by_stroke")
+									return null
+								if not hit_target:
+									hit_target = true
+									matched_keys[k] = true
+									remaining_keys.erase(k)
+								covered[p] = 1
+								uncovered_count -= 1
+							elif sd <= margin:
+								if not hit_target:
+									if has_stamp_in_front:
+										_record_analytic_fallback(clock, "occluded_by_stamp")
+										return null
+									ambiguous_keys[k] = true
+								uncertain_occl[p] = 1
+						if is_aligned_op and not remaining_keys.is_empty() and uncovered_count > 0:
+							var sx0_t := minf(p0.x, p1.x) - op_radius
+							var sx1_t := maxf(p0.x, p1.x) + op_radius
+							var sy0_t := minf(p0.y, p1.y) - op_radius
+							var sy1_t := maxf(p0.y, p1.y) + op_radius
+							_merge_occl_rect(occl_rects, sx0_t, sy0_t, sx1_t, sy1_t, own_x0, own_y0, own_x1, own_y1)
+							for p in pt_count:
+								if covered[p] != 0:
+									continue
+								var pt_t := actor_pts[p]
+								for r in occl_rects:
+									if pt_t.x >= r[0] + margin and pt_t.x <= r[2] - margin and pt_t.y >= r[1] + margin and pt_t.y <= r[3] - margin:
+										covered[p] = 1
+										uncovered_count -= 1
+										break
+					elif is_aligned_op:
+						var sx0 := minf(p0.x, p1.x) - op_radius
+						var sx1 := maxf(p0.x, p1.x) + op_radius
+						var sy0 := minf(p0.y, p1.y) - op_radius
+						var sy1 := maxf(p0.y, p1.y) + op_radius
+						_merge_occl_rect(occl_rects, sx0, sy0, sx1, sy1, own_x0, own_y0, own_x1, own_y1)
+						for p in pt_count:
+							if covered[p] != 0:
+								continue
+							var pt := actor_pts[p]
+							var inside_merged := false
+							for r in occl_rects:
+								if pt.x >= r[0] + margin and pt.x <= r[2] - margin and pt.y >= r[1] + margin and pt.y <= r[3] - margin:
+									inside_merged = true
+									break
+							if inside_merged:
+								covered[p] = 1
+								uncovered_count -= 1
+							else:
+								var sd := _stroke_signed_distance(p0, p1, op_radius, true, false, pt, use_capsule)
+								if sd < -margin:
+									covered[p] = 1
+									uncovered_count -= 1
+								elif sd <= margin:
+									uncertain_occl[p] = 1
+					else:
+						for p in pt_count:
+							if covered[p] != 0:
+								continue
+							var sd := _stroke_signed_distance(p0, p1, op_radius, false, is_dot_op, actor_pts[p], use_capsule)
+							if sd < -margin:
+								covered[p] = 1
+								uncovered_count -= 1
+							elif sd <= margin:
+								uncertain_occl[p] = 1
+	for k in remaining_keys.keys():
+		if ambiguous_keys.has(k):
+			_record_analytic_fallback(clock, "boundary_margin")
+			return null
+	# Only check stage / white backdrop if at least one actor pixel is NOT occluded by Pen.
+	if not remaining_keys.is_empty() and uncovered_count > 0:
+		var rem_wants_white := remaining_keys.has(white_key)
+		if stage_actor != null:
+			if _has_warp_effects(stage_actor):
+				_record_analytic_fallback(clock, "stage_warp")
+				return null
+			var st_sum := _tex_color_summary(stage_actor.texture)
+			var st_safe: bool = (
+				stage_actor.effects.ghost == 0.0
+				and bool(st_sum.get("ok", false))
+				and not bool(st_sum.get("has_semi_alpha", true))
+				and (not rem_wants_white or bool(st_sum.get("all_opaque", false)))
+				and not _tex_can_match(st_sum, float(stage_actor.effects.color), float(stage_actor.effects.brightness), remaining_keys, target_rgbs)
+			)
+			if not st_safe:
+				if _stage_region_can_match(stage_actor, own, pen, target_rgbs):
+					_record_analytic_fallback(clock, "stage_match")
+					return null
+		elif rem_wants_white:
+			_record_analytic_fallback(clock, "white_backdrop")
+			return null
+	for i in target_keys_list.size():
+		results[i] = matched_keys.has(target_keys_list[i])
+	clock.analytic_hits += 1
+	return results
+
 static func touching_colors(actor, targets: Array, mask_value: Variant = null) -> Array[bool]:
 	var results: Array[bool] = []
 	results.resize(targets.size())
@@ -533,6 +1075,10 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	if has_pen_ink:
 		var stage_index := candidates.find(actor.stage)
 		candidates.insert(stage_index if stage_index >= 0 else candidates.size(), null)
+	if actor.clock.get("analytic_collision") == true:
+		var analytic = _touching_colors_analytic(actor, targets, has_mask, own, candidates, pen, has_pen_ink)
+		if analytic != null:
+			return analytic
 	# Share the composed pixels only within this query. A new query may see
 	# different ink, costumes, effects, layer order or actor transforms.
 	if use_windowed_gpu and own.size.x < pen.PATCH_SIZE - 1 and own.size.y < pen.PATCH_SIZE - 1:

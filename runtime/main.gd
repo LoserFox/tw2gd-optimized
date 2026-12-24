@@ -20,6 +20,10 @@ var actors: Array = []
 var pen
 var collision_pen_pixels := false
 var fast_collision := false
+var analytic_collision := false
+var analytic_hits := 0
+var analytic_fallbacks := 0
+var analytic_fallback_reasons: Dictionary = {}
 
 # Avoid replaying a backlog of expensive Pen draws before presenting one frame.
 # Leave headless tools and other projects embedding the scene alone.
