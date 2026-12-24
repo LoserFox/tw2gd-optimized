@@ -77,6 +77,7 @@ var param_map: Dictionary = {}
 var param_count := 0
 var param_dirty := false
 var _param_cache := PackedColorArray()
+var _slot_colors := PackedColorArray()
 
 var b_pts := PackedVector2Array()
 var b_uvs := PackedVector2Array()
@@ -84,7 +85,6 @@ var b_cols := PackedColorArray()
 var b_idxs := PackedInt32Array()
 var _b_vlen := 0
 var _b_ilen := 0
-var _atlas_sizes: Dictionary = {}
 const EMPTY_PARAMS: Array = []
 
 static var _dot_cos: PackedFloat32Array
@@ -205,18 +205,28 @@ func _ensure_batch_resources() -> void:
 	if not param_image:
 		param_image = Image.create_empty(MAX_PARAM_SLOTS, 1, false, Image.FORMAT_RGBAF)
 		param_image.fill(Color(0, 0, 0, 0))
+		# Reserve slot 0 permanently for unshaded opaque stamps (hue=0, bri=0, alpha=1).
+		var default_c := Color(0.0, 0.0, 1.0, 1.0)
+		param_image.set_pixel(0, 0, default_c)
 		param_texture = ImageTexture.create_from_image(param_image)
 		param_material = ShaderMaterial.new()
 		param_material.shader = BATCH_SHADER
 		param_material.set_shader_parameter("param_tex", param_texture)
 		_param_cache.resize(MAX_PARAM_SLOTS)
 		_param_cache.fill(Color(0, 0, 0, 0))
+		_param_cache[0] = default_c
+		_slot_colors.resize(MAX_PARAM_SLOTS)
+		for s in MAX_PARAM_SLOTS:
+			_slot_colors[s] = Color(float(s) / 255.0, 0.0, 0.0, 1.0)
+		param_map.clear()
+		param_map[Vector3(0.0, 0.0, 1.0)] = 0
+		param_count = 1
 		param_dirty = false
 
 func _atlas_lookup(tex: Texture2D) -> Variant:
-	var id := tex.get_instance_id()
-	if atlas_entries.has(id):
-		return atlas_entries[id]
+	var cached: Variant = atlas_entries.get(tex)
+	if cached != null:
+		return cached
 	var tex_size := tex.get_size()
 	var tw := int(tex_size.x)
 	var th := int(tex_size.y)
@@ -245,15 +255,24 @@ func _atlas_lookup(tex: Texture2D) -> Variant:
 	if th > atlas_row_h:
 		atlas_row_h = th
 	var inv_s := 1.0 / float(ATLAS_SIZE)
-	var uv_rect := Rect2(dst.x * inv_s, dst.y * inv_s, float(tw) * inv_s, float(th) * inv_s)
-	atlas_entries[id] = uv_rect
-	_atlas_sizes[id] = tex_size
-	return uv_rect
+	var u0 := float(dst.x) * inv_s
+	var v0 := float(dst.y) * inv_s
+	var u1 := float(dst.x + tw) * inv_s
+	var v1 := float(dst.y + th) * inv_s
+	var ftw := float(tw)
+	var fth := float(th)
+	# Packed [u0, v0, u1, v1, tw, th, -tw*0.5, -th*0.5] avoids secondary size lookups.
+	var entry := [u0, v0, u1, v1, ftw, fth, -ftw * 0.5, -fth * 0.5]
+	atlas_entries[tex] = entry
+	return entry
 
 func _alloc_param_slot(hue_shift: float, brightness: float, ghost_alpha: float) -> int:
+	if hue_shift == 0.0 and brightness == 0.0 and ghost_alpha == 1.0:
+		return 0
 	var key := Vector3(hue_shift, brightness, ghost_alpha)
-	if param_map.has(key):
-		return int(param_map[key])
+	var existing: Variant = param_map.get(key)
+	if existing != null:
+		return int(existing)
 	if param_count >= MAX_PARAM_SLOTS:
 		return -1
 	var slot := param_count
@@ -588,36 +607,36 @@ func _batch_segments(segs: PackedVector2Array, diameter: float, ink: Color) -> v
 		_b_vlen = base + 4
 		_b_ilen = i_base2 + 6
 
-func _batch_quad(cmd: Array, uv_rect: Rect2, slot: int) -> void:
-	var tex: Texture2D = cmd[1]
+func _batch_quad(cmd: Array, entry: Array, slot: int) -> void:
 	var xf: Transform2D = cmd[2]
 	var off: Vector2 = cmd[3]
-	var centered: bool = cmd[4]
-	var flip_h: bool = cmd[5]
-	var flip_v: bool = cmd[6]
-	var tid := tex.get_instance_id()
-	var tex_size: Vector2 = _atlas_sizes[tid] if _atlas_sizes.has(tid) else tex.get_size()
-	var pos := (-tex_size * 0.5 + off) if centered else off
-	var x0 := pos.x
-	var y0 := pos.y
-	var x1 := pos.x + tex_size.x
-	var y1 := pos.y + tex_size.y
-	var u0 := uv_rect.position.x
-	var v0 := uv_rect.position.y
-	var u1 := uv_rect.end.x
-	var v1 := uv_rect.end.y
-	if flip_h:
+	var x0: float = (entry[6] + off.x) if cmd[4] else off.x
+	var y0: float = (entry[7] + off.y) if cmd[4] else off.y
+	var x1: float = x0 + entry[4]
+	var y1: float = y0 + entry[5]
+	var u0: float = entry[0]
+	var v0: float = entry[1]
+	var u1: float = entry[2]
+	var v1: float = entry[3]
+	if cmd[5]:
 		var tu := u0; u0 = u1; u1 = tu
-	if flip_v:
+	if cmd[6]:
 		var tv := v0; v0 = v1; v1 = tv
-	var col := Color(float(slot) / 255.0, 0.0, 0.0, 1.0)
+	var col: Color = _slot_colors[slot]
 	var base := _b_vlen
 	if base + 4 > b_pts.size() or _b_ilen + 6 > b_idxs.size():
 		_batch_ensure(4, 6)
-	b_pts[base] = xf * Vector2(x0, y0)
-	b_pts[base + 1] = xf * Vector2(x1, y0)
-	b_pts[base + 2] = xf * Vector2(x1, y1)
-	b_pts[base + 3] = xf * Vector2(x0, y1)
+	var xx := xf.x
+	var xy := xf.y
+	var xo := xf.origin
+	var xx0 := xx.x * x0; var xy0 := xx.y * x0
+	var xx1 := xx.x * x1; var xy1 := xx.y * x1
+	var yx0 := xy.x * y0 + xo.x; var yy0 := xy.y * y0 + xo.y
+	var yx1 := xy.x * y1 + xo.x; var yy1 := xy.y * y1 + xo.y
+	b_pts[base] = Vector2(xx0 + yx0, xy0 + yy0)
+	b_pts[base + 1] = Vector2(xx1 + yx0, xy1 + yy0)
+	b_pts[base + 2] = Vector2(xx1 + yx1, xy1 + yy1)
+	b_pts[base + 3] = Vector2(xx0 + yx1, xy0 + yy1)
 	b_uvs[base] = Vector2(u0, v0)
 	b_uvs[base + 1] = Vector2(u1, v0)
 	b_uvs[base + 2] = Vector2(u1, v1)
@@ -692,8 +711,10 @@ func _build_draw_list() -> void:
 	var est_cmds := pending.size()
 	if b_pts.size() < est_cmds * 4 or b_idxs.size() < est_cmds * 6:
 		_batch_ensure(est_cmds * 4, est_cmds * 6)
-	param_map.clear()
-	param_count = 0
+	if param_count > MAX_PARAM_SLOTS - 16:
+		param_map.clear()
+		param_map[Vector3(0.0, 0.0, 1.0)] = 0
+		param_count = 1
 	atlas_full_this_frame = false
 	var draw_order := 0
 	for cmd in pending:
@@ -710,20 +731,23 @@ func _build_draw_list() -> void:
 				draw_order = _flush_batch(draw_order)
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
 				continue
-			var uv_rect = _atlas_lookup(cmd[1])
-			if uv_rect == null:
+			var entry = _atlas_lookup(cmd[1])
+			if entry == null:
 				draw_order = _flush_batch(draw_order)
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
 				continue
-			var hue_shift: float = params[0] if not params.is_empty() else 0.0
-			var brightness: float = params[5] if not params.is_empty() else 0.0
-			var ghost_alpha: float = cmd[7]
-			var slot := _alloc_param_slot(hue_shift, brightness, ghost_alpha)
+			var slot: int
+			if params.is_empty() and cmd[7] == 1.0:
+				slot = 0
+			else:
+				var hue_shift: float = params[0] if not params.is_empty() else 0.0
+				var brightness: float = params[5] if not params.is_empty() else 0.0
+				slot = _alloc_param_slot(hue_shift, brightness, cmd[7])
 			if slot < 0:
 				draw_order = _flush_batch(draw_order)
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
 				continue
-			_batch_quad(cmd, uv_rect, slot)
+			_batch_quad(cmd, entry, slot)
 	draw_order = _flush_batch(draw_order)
 	if atlas_dirty:
 		atlas_texture.update(atlas_image)
@@ -812,6 +836,105 @@ func _clear_patch_items() -> void:
 		item_pool.append(ci)
 	patch_items.clear()
 
+func _try_emit_patch_pen_direct(ox: int, oy: int, shift: Transform2D, parent_ci: RID, order: int) -> int:
+	if not analytic_enabled or not analytic_valid:
+		return -1
+	var px0 := float(ox) - 1.0
+	var py0 := float(oy) - 1.0
+	var px1 := float(ox + PATCH_SIZE) + 1.0
+	var py1 := float(oy + PATCH_SIZE) + 1.0
+	var hits: Array = []
+	for op_list in [analytic_flushed, pending]:
+		for cmd in op_list:
+			var kind: int = cmd[0]
+			if kind == 0:
+				var p0: Vector2 = cmd[1]
+				var p1: Vector2 = cmd[2]
+				var pad: float = cmd[3] * 0.5 + 2.0
+				if maxf(p0.x, p1.x) + pad < px0 or minf(p0.x, p1.x) - pad > px1 or maxf(p0.y, p1.y) + pad < py0 or minf(p0.y, p1.y) - pad > py1:
+					continue
+				hits.append(cmd)
+			elif kind == 2:
+				var pad2: float = cmd[2] * 0.5 + 2.0
+				if cmd.size() > 7:
+					if cmd[6] + pad2 < px0 or cmd[4] - pad2 > px1 or cmd[7] + pad2 < py0 or cmd[5] - pad2 > py1:
+						continue
+				hits.append(cmd)
+			else:
+				if cmd.size() > 9:
+					var r_bound: float = cmd[9]
+					if r_bound >= 0.0:
+						var org: Vector2 = cmd[2].origin
+						if org.x + r_bound + 2.0 < px0 or org.x - r_bound - 2.0 > px1 or org.y + r_bound + 2.0 < py0 or org.y - r_bound - 2.0 > py1:
+							continue
+				var params: Array = cmd[8]
+				var is_warp: bool = not params.is_empty() and (
+					params[1] != 0.0 or params[2] != 0.0 or params[3] != 0.0 or params[4] != 0.0
+				)
+				if is_warp:
+					return -1
+				hits.append(cmd)
+	if hits.is_empty():
+		return order
+	_ensure_batch_resources()
+	_batch_reset()
+	if param_count > MAX_PARAM_SLOTS - 16:
+		param_map.clear()
+		param_map[Vector3(0.0, 0.0, 1.0)] = 0
+		param_count = 1
+	atlas_full_this_frame = false
+	for cmd in hits:
+		var kind: int = cmd[0]
+		if kind == 0:
+			_batch_stroke(cmd[1], cmd[2], cmd[3], cmd[4])
+		elif kind == 2:
+			_batch_segments(cmd[1], cmd[2], cmd[3])
+		else:
+			var entry = _atlas_lookup(cmd[1])
+			if entry == null:
+				_batch_reset()
+				return -1
+			var params: Array = cmd[8]
+			var slot: int
+			if params.is_empty() and cmd[7] == 1.0:
+				slot = 0
+			else:
+				var hue_shift: float = params[0] if not params.is_empty() else 0.0
+				var brightness: float = params[5] if not params.is_empty() else 0.0
+				slot = _alloc_param_slot(hue_shift, brightness, cmd[7])
+			if slot < 0:
+				_batch_reset()
+				return -1
+			_batch_quad(cmd, entry, slot)
+	if atlas_dirty:
+		atlas_texture.update(atlas_image)
+		atlas_dirty = false
+	if param_dirty:
+		param_texture.update(param_image)
+		param_dirty = false
+	if _b_ilen == 0:
+		return order
+	if _b_vlen != b_pts.size():
+		b_pts.resize(_b_vlen)
+		b_uvs.resize(_b_vlen)
+		b_cols.resize(_b_vlen)
+	if _b_ilen != b_idxs.size():
+		b_idxs.resize(_b_ilen)
+	var ci: RID = item_pool.pop_back() if not item_pool.is_empty() else RenderingServer.canvas_item_create()
+	RenderingServer.canvas_item_clear(ci)
+	RenderingServer.canvas_item_set_parent(ci, parent_ci)
+	RenderingServer.canvas_item_set_draw_index(ci, order)
+	RenderingServer.canvas_item_set_visible(ci, true)
+	RenderingServer.canvas_item_set_material(ci, param_material.get_rid())
+	RenderingServer.canvas_item_add_set_transform(ci, shift)
+	RenderingServer.canvas_item_add_triangle_array(
+		ci, b_idxs, b_pts, b_cols, b_uvs,
+		PackedInt32Array(), PackedFloat32Array(), atlas_texture.get_rid()
+	)
+	patch_items.append(ci)
+	_batch_reset()
+	return order + 1
+
 # Composite Pen + overlapping sprites (including giant SVGs and shader effects)
 # on the GPU inside a tiny 64x64 patch SubViewport, avoiding CPU downloads of
 # full-screen overlay textures like Dusttrust's 3937x2283 effect sprites.
@@ -821,9 +944,11 @@ func render_scene_patch(own: Rect2, candidates: Array) -> PackedByteArray:
 	var ox := floori(own.position.x)
 	var oy := floori(own.position.y)
 	var key: Array = [pen_rev, ox, oy, candidates.size()]
+	var has_pen_cand := false
 	for i in range(candidates.size() - 1, -1, -1):
 		var other = candidates[i]
 		if other == null:
+			has_pen_cand = true
 			key.append(0)
 		else:
 			key.append(other.get_instance_id())
@@ -834,34 +959,47 @@ func render_scene_patch(own: Rect2, candidates: Array) -> PackedByteArray:
 			key.append(other.effects.hash())
 	if key == patch_cache_key and not patch_cache_data.is_empty():
 		return patch_cache_data
-	flush_gpu()
 	_ensure_patch_vp()
 	_clear_patch_items()
 	var shift := Transform2D(0.0, Vector2(-ox, -oy))
+	var parent_ci := patch_root.get_canvas_item()
 	var order := 0
 	var bg_ci: RID = item_pool.pop_back() if not item_pool.is_empty() else RenderingServer.canvas_item_create()
 	RenderingServer.canvas_item_clear(bg_ci)
 	RenderingServer.canvas_item_set_material(bg_ci, RID())
-	RenderingServer.canvas_item_set_parent(bg_ci, patch_root.get_canvas_item())
+	RenderingServer.canvas_item_set_parent(bg_ci, parent_ci)
 	RenderingServer.canvas_item_set_draw_index(bg_ci, order)
 	RenderingServer.canvas_item_set_visible(bg_ci, true)
 	RenderingServer.canvas_item_add_rect(bg_ci, Rect2(0, 0, PATCH_SIZE, PATCH_SIZE), Color.WHITE)
 	patch_items.append(bg_ci)
 	order += 1
+	var need_full_flush := false
 	# candidates is front-to-back; draw back-to-front on top of white backdrop.
 	for i in range(candidates.size() - 1, -1, -1):
 		var other = candidates[i]
-		var ci: RID = item_pool.pop_back() if not item_pool.is_empty() else RenderingServer.canvas_item_create()
-		RenderingServer.canvas_item_clear(ci)
-		RenderingServer.canvas_item_set_parent(ci, patch_root.get_canvas_item())
-		RenderingServer.canvas_item_set_draw_index(ci, order)
-		RenderingServer.canvas_item_set_visible(ci, true)
-		order += 1
 		if other == null:
-			RenderingServer.canvas_item_set_material(ci, premul_material.get_rid())
-			RenderingServer.canvas_item_add_set_transform(ci, shift)
-			RenderingServer.canvas_item_add_texture_rect(ci, Rect2(0, 0, stage_width, stage_height), surface.get_texture().get_rid(), false, Color.WHITE)
+			var next_order := _try_emit_patch_pen_direct(ox, oy, shift, parent_ci, order)
+			if next_order >= 0:
+				order = next_order
+				continue
+			need_full_flush = true
+			var pci: RID = item_pool.pop_back() if not item_pool.is_empty() else RenderingServer.canvas_item_create()
+			RenderingServer.canvas_item_clear(pci)
+			RenderingServer.canvas_item_set_parent(pci, parent_ci)
+			RenderingServer.canvas_item_set_draw_index(pci, order)
+			RenderingServer.canvas_item_set_visible(pci, true)
+			order += 1
+			RenderingServer.canvas_item_set_material(pci, premul_material.get_rid())
+			RenderingServer.canvas_item_add_set_transform(pci, shift)
+			RenderingServer.canvas_item_add_texture_rect(pci, Rect2(0, 0, stage_width, stage_height), surface.get_texture().get_rid(), false, Color.WHITE)
+			patch_items.append(pci)
 		elif other.texture != null:
+			var ci: RID = item_pool.pop_back() if not item_pool.is_empty() else RenderingServer.canvas_item_create()
+			RenderingServer.canvas_item_clear(ci)
+			RenderingServer.canvas_item_set_parent(ci, parent_ci)
+			RenderingServer.canvas_item_set_draw_index(ci, order)
+			RenderingServer.canvas_item_set_visible(ci, true)
+			order += 1
 			var visual_node = other.sprite if ("sprite" in other and other.sprite != null) else other
 			var mat_rid: RID = visual_node.material.get_rid() if visual_node.material is ShaderMaterial else RID()
 			RenderingServer.canvas_item_set_material(ci, mat_rid)
@@ -876,7 +1014,9 @@ func render_scene_patch(own: Rect2, candidates: Array) -> PackedByteArray:
 			RenderingServer.canvas_item_add_set_transform(ci, shift * other.transform)
 			var tint: Color = visual_node.self_modulate if (not mat_rid.is_valid() or visual_node.material == other._shared_brightness_material()) else Color.WHITE
 			RenderingServer.canvas_item_add_texture_rect(ci, rect, tex.get_rid(), false, tint)
-		patch_items.append(ci)
+			patch_items.append(ci)
+	if need_full_flush and has_pen_cand:
+		flush_gpu()
 	var vp_rid := patch_vp.get_viewport_rid()
 	var root_rid := get_tree().root.get_viewport_rid()
 	RenderingServer.viewport_set_update_mode(root_rid, RenderingServer.VIEWPORT_UPDATE_DISABLED)

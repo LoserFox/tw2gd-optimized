@@ -638,13 +638,20 @@ func _get_stamp_meta(idx: int) -> Array:
 	_stamp_meta[idx] = entry
 	return entry
 
+var _cached_max_r_costume: int = -1
+var _cached_max_r: float = 0.0
+
 func costume_max_radius() -> float:
+	if _cached_max_r_costume == costume:
+		return _cached_max_r
 	if outfits.is_empty():
 		return 0.0
 	var meta := _get_stamp_meta(costume)
 	if meta.is_empty():
 		return 0.0
-	return float(meta[4]) * float(meta[3])
+	_cached_max_r_costume = costume
+	_cached_max_r = float(meta[4]) * float(meta[3])
+	return _cached_max_r
 
 func pen_stamp() -> void:
 	var pen = clock.pen

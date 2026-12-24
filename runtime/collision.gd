@@ -1575,15 +1575,29 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	var own_y0 := own.position.y
 	var own_x1 := own.end.x
 	var own_y1 := own.end.y
+	var stage_ref = actor.stage
 	for other in actor.clock.actors:
-		if other==actor or not other.visible or other.effects.ghost >= 100.0:
+		if other == actor or not other.visible:
 			continue
-		if other != actor.stage and (other.sprite == null or not other.sprite._has_warp):
-			var other_r: float = other.costume_max_radius() * absf(other.size_percent) * 0.01 + 3.0
-			var ox: float = hw_st + other.scratch_x
-			var oy: float = hh_st - other.scratch_y
-			if ox + other_r < own_x0 or ox - other_r > own_x1 or oy + other_r < own_y0 or oy - other_r > own_y1:
+		var osp = other.sprite
+		if osp != null:
+			if osp._ghost_alpha <= 0.0:
 				continue
+			if other != stage_ref and not osp._has_warp:
+				var other_r: float = other.costume_max_radius() * absf(other.size_percent) * 0.01 + 3.0
+				var ox: float = hw_st + other.scratch_x
+				var oy: float = hh_st - other.scratch_y
+				if ox + other_r < own_x0 or ox - other_r > own_x1 or oy + other_r < own_y0 or oy - other_r > own_y1:
+					continue
+		else:
+			if other.effects.ghost >= 100.0:
+				continue
+			if other != stage_ref:
+				var other_r: float = other.costume_max_radius() * absf(other.size_percent) * 0.01 + 3.0
+				var ox: float = hw_st + other.scratch_x
+				var oy: float = hh_st - other.scratch_y
+				if ox + other_r < own_x0 or ox - other_r > own_x1 or oy + other_r < own_y0 or oy - other_r > own_y1:
+					continue
 		prepare_actor(other)
 		if snapped_bounds(other).intersects(own,true):
 			candidates.append(other)
@@ -1593,7 +1607,7 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	var has_pen_ink: bool = pen != null and pen.has_ink
 	var use_windowed_gpu: bool = pen != null and not pen.headless and pen.surface != null
 	if has_pen_ink:
-		var stage_index := candidates.find(actor.stage)
+		var stage_index := candidates.find(stage_ref)
 		candidates.insert(stage_index if stage_index >= 0 else candidates.size(), null)
 	if actor.clock.get("analytic_collision") == true:
 		var analytic = _touching_colors_analytic(actor, targets, has_mask, own, candidates, pen, has_pen_ink)
