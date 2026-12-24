@@ -1846,11 +1846,26 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     ...(clickHats.length ? clickHats.map(([site,fn])=>'    '+callHat(site,fn,true)) : ['    pass']), '');
   if (scheduled) {
     for(const [kind,hats] of [['broadcast',broadcastHats],['backdrop',backdropHats]]){
-      lines.push(`func ${kind}_hat(message: String) -> Array:`,'    var jobs: Array = []');
-      for(const [match,site,fn] of hats)
-        lines.push(`    if message == ${literal(match.toLowerCase())}:`,
-          `        var job = ${callHat(site,fn,true)}`, '        if job != null: jobs.append(job)');
-      lines.push('    return jobs','');
+      if (!hats.length) {
+        lines.push(`func ${kind}_hat(_message: String) -> Array:`, '    return []', '');
+        continue;
+      }
+      const grouped = new Map<string, Array<[string, string]>>();
+      for (const [match, site, fn] of hats) {
+        const key = match.toLowerCase();
+        let list = grouped.get(key);
+        if (!list) { list = []; grouped.set(key, list); }
+        list.push([site, fn]);
+      }
+      lines.push(`func ${kind}_hat(message: String) -> Array:`, '    match message:');
+      for (const [key, list] of grouped) {
+        lines.push(`        ${literal(key)}:`, '            var jobs: Array = []', '            var job: Variant');
+        for (const [site, fn] of list) {
+          lines.push(`            job = ${callHat(site,fn,true)}`, '            if job != null: jobs.append(job)');
+        }
+        lines.push('            return jobs');
+      }
+      lines.push('    return []', '');
     }
     lines.push('func poll_hats() -> void:');
     for(const [site,fn,condition] of edgeHats){

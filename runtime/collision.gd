@@ -1055,6 +1055,8 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	results.fill(false)
 	if targets.is_empty():
 		return results
+	if actor.clock.get("_layers_dirty") == true:
+		actor.clock.flush_layers()
 	prepare_actor(actor)
 	var mask := rgb(mask_value)
 	var has_mask := not is_same(mask_value, null)

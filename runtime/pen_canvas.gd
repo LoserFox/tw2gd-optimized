@@ -81,6 +81,10 @@ var b_pts := PackedVector2Array()
 var b_uvs := PackedVector2Array()
 var b_cols := PackedColorArray()
 var b_idxs := PackedInt32Array()
+var _b_vlen := 0
+var _b_ilen := 0
+var _atlas_sizes: Dictionary = {}
+const EMPTY_PARAMS: Array = []
 
 static var _dot_cos: PackedFloat32Array
 static var _dot_sin: PackedFloat32Array
@@ -240,6 +244,7 @@ func _atlas_lookup(tex: Texture2D) -> Variant:
 	var inv_s := 1.0 / float(ATLAS_SIZE)
 	var uv_rect := Rect2(dst.x * inv_s, dst.y * inv_s, float(tw) * inv_s, float(th) * inv_s)
 	atlas_entries[id] = uv_rect
+	_atlas_sizes[id] = tex_size
 	return uv_rect
 
 func _alloc_param_slot(hue_shift: float, brightness: float, ghost_alpha: float) -> int:
@@ -383,36 +388,58 @@ func stamp(actor: Node2D) -> void:
 		else:
 			analytic_flushed.append(cmd)
 
+func stamp_direct(tex: Texture2D, xf: Transform2D, off: Vector2, is_centered: bool, is_flip_h: bool, is_flip_v: bool, ghost_alpha: float, shader_params: Array) -> void:
+	has_ink = true
+	_invalidate_gpu_cache()
+	if not headless or (analytic_enabled and analytic_valid):
+		var cmd := [1, tex, xf, off, is_centered, is_flip_h, is_flip_v, ghost_alpha, shader_params]
+		if not headless:
+			pending.append(cmd)
+		elif analytic_flushed.size() >= ANALYTIC_MAX_OPS:
+			analytic_valid = false
+			analytic_flushed.clear()
+		else:
+			analytic_flushed.append(cmd)
+
 func _batch_reset() -> void:
-	b_pts.clear()
-	b_uvs.clear()
-	b_cols.clear()
-	b_idxs.clear()
+	_b_vlen = 0
+	_b_ilen = 0
+
+func _batch_ensure(add_v: int, add_i: int) -> void:
+	var need_v := _b_vlen + add_v
+	if need_v > b_pts.size():
+		var cap_v := maxi(need_v, b_pts.size() * 2 + 64)
+		b_pts.resize(cap_v)
+		b_uvs.resize(cap_v)
+		b_cols.resize(cap_v)
+	var need_i := _b_ilen + add_i
+	if need_i > b_idxs.size():
+		b_idxs.resize(maxi(need_i, b_idxs.size() * 2 + 96))
 
 func _batch_stroke(start: Vector2, finish: Vector2, diameter: float, ink: Color) -> void:
 	var radius := diameter * 0.5
-	var base := b_pts.size()
+	var base := _b_vlen
 	if start.is_equal_approx(finish):
 		var use8 := diameter <= 4.0
 		var segs := DOT8_SEGMENTS if use8 else DOT_SEGMENTS
 		var c_tab := _dot8_cos if use8 else _dot_cos
 		var s_tab := _dot8_sin if use8 else _dot_sin
-		var v_end := base + segs
-		b_pts.resize(v_end)
-		b_uvs.resize(v_end)
-		b_cols.resize(v_end)
+		var tri_count := segs - 2
+		var add_i := tri_count * 3
+		if base + segs > b_pts.size() or _b_ilen + add_i > b_idxs.size():
+			_batch_ensure(segs, add_i)
 		for i in segs:
 			b_pts[base + i] = start + Vector2(c_tab[i] * radius, s_tab[i] * radius)
 			b_uvs[base + i] = STROKE_UV
 			b_cols[base + i] = ink
-		var tri_count := segs - 2
-		var i_base := b_idxs.size()
-		b_idxs.resize(i_base + tri_count * 3)
+		var i_base := _b_ilen
 		for i in tri_count:
 			var k := i_base + i * 3
 			b_idxs[k] = base
 			b_idxs[k + 1] = base + i + 1
 			b_idxs[k + 2] = base + i + 2
+		_b_vlen = base + segs
+		_b_ilen = i_base + add_i
 		return
 	var p0: Vector2
 	var p1: Vector2
@@ -438,23 +465,23 @@ func _batch_stroke(start: Vector2, finish: Vector2, diameter: float, ink: Color)
 		var nrm := Vector2(-delta.y * inv_len, delta.x * inv_len)
 		p0 = start + nrm; p1 = finish + nrm
 		p2 = finish - nrm; p3 = start - nrm
-	b_pts.resize(base + 4)
-	b_uvs.resize(base + 4)
-	b_cols.resize(base + 4)
+	if base + 4 > b_pts.size() or _b_ilen + 6 > b_idxs.size():
+		_batch_ensure(4, 6)
 	b_pts[base] = p0; b_pts[base + 1] = p1
 	b_pts[base + 2] = p2; b_pts[base + 3] = p3
 	b_uvs[base] = STROKE_UV; b_uvs[base + 1] = STROKE_UV
 	b_uvs[base + 2] = STROKE_UV; b_uvs[base + 3] = STROKE_UV
 	b_cols[base] = ink; b_cols[base + 1] = ink
 	b_cols[base + 2] = ink; b_cols[base + 3] = ink
-	var i_base2 := b_idxs.size()
-	b_idxs.resize(i_base2 + 6)
+	var i_base2 := _b_ilen
 	b_idxs[i_base2] = base
 	b_idxs[i_base2 + 1] = base + 1
 	b_idxs[i_base2 + 2] = base + 2
 	b_idxs[i_base2 + 3] = base
 	b_idxs[i_base2 + 4] = base + 2
 	b_idxs[i_base2 + 5] = base + 3
+	_b_vlen = base + 4
+	_b_ilen = i_base2 + 6
 
 func _batch_quad(cmd: Array, uv_rect: Rect2, slot: int) -> void:
 	var tex: Texture2D = cmd[1]
@@ -463,7 +490,8 @@ func _batch_quad(cmd: Array, uv_rect: Rect2, slot: int) -> void:
 	var centered: bool = cmd[4]
 	var flip_h: bool = cmd[5]
 	var flip_v: bool = cmd[6]
-	var tex_size := tex.get_size()
+	var tid := tex.get_instance_id()
+	var tex_size: Vector2 = _atlas_sizes[tid] if _atlas_sizes.has(tid) else tex.get_size()
 	var pos := (-tex_size * 0.5 + off) if centered else off
 	var x0 := pos.x
 	var y0 := pos.y
@@ -478,10 +506,9 @@ func _batch_quad(cmd: Array, uv_rect: Rect2, slot: int) -> void:
 	if flip_v:
 		var tv := v0; v0 = v1; v1 = tv
 	var col := Color(float(slot) / 255.0, 0.0, 0.0, 1.0)
-	var base := b_pts.size()
-	b_pts.resize(base + 4)
-	b_uvs.resize(base + 4)
-	b_cols.resize(base + 4)
+	var base := _b_vlen
+	if base + 4 > b_pts.size() or _b_ilen + 6 > b_idxs.size():
+		_batch_ensure(4, 6)
 	b_pts[base] = xf * Vector2(x0, y0)
 	b_pts[base + 1] = xf * Vector2(x1, y0)
 	b_pts[base + 2] = xf * Vector2(x1, y1)
@@ -494,18 +521,25 @@ func _batch_quad(cmd: Array, uv_rect: Rect2, slot: int) -> void:
 	b_cols[base + 1] = col
 	b_cols[base + 2] = col
 	b_cols[base + 3] = col
-	var i_base := b_idxs.size()
-	b_idxs.resize(i_base + 6)
+	var i_base := _b_ilen
 	b_idxs[i_base] = base
 	b_idxs[i_base + 1] = base + 1
 	b_idxs[i_base + 2] = base + 2
 	b_idxs[i_base + 3] = base
 	b_idxs[i_base + 4] = base + 2
 	b_idxs[i_base + 5] = base + 3
+	_b_vlen = base + 4
+	_b_ilen = i_base + 6
 
 func _flush_batch(draw_order: int) -> int:
-	if b_idxs.is_empty():
+	if _b_ilen == 0:
 		return draw_order
+	if _b_vlen != b_pts.size():
+		b_pts.resize(_b_vlen)
+		b_uvs.resize(_b_vlen)
+		b_cols.resize(_b_vlen)
+	if _b_ilen != b_idxs.size():
+		b_idxs.resize(_b_ilen)
 	var ci := _acquire_item(draw_order)
 	RenderingServer.canvas_item_set_material(ci, param_material.get_rid())
 	RenderingServer.canvas_item_add_triangle_array(
@@ -550,6 +584,9 @@ func _build_draw_list() -> void:
 		return
 	_ensure_batch_resources()
 	_batch_reset()
+	var est_cmds := pending.size()
+	if b_pts.size() < est_cmds * 4 or b_idxs.size() < est_cmds * 6:
+		_batch_ensure(est_cmds * 4, est_cmds * 6)
 	param_map.clear()
 	param_count = 0
 	atlas_full_this_frame = false

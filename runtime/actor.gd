@@ -28,6 +28,7 @@ var collision_inverse_cache := PackedFloat32Array()
 
 static var _zero_effects := {"color": 0.0, "fisheye": 0.0, "whirl": 0.0, "pixelate": 0.0, "mosaic": 0.0, "brightness": 0.0, "ghost": 0.0}
 static var _default_pen_params := {"color": 66.66, "saturation": 100.0, "brightness": 100.0, "transparency": 0.0}
+const _EMPTY_PARAMS: Array = []
 
 func _ready() -> void:
 	_bind_components()
@@ -262,6 +263,7 @@ var style: String:
 		style = value
 		if _setup_complete and visible: clock.mark_redraw()
 var _costume_indices := {}
+var _stamp_meta := {}
 var _size_cache_costume := -1
 var _size_cache_input := NAN
 var _size_cache_output := NAN
@@ -270,6 +272,7 @@ var outfits: Array = []:
 	set(value):
 		outfits = value
 		_costume_indices.clear()
+		_stamp_meta.clear()
 		_size_cache_costume = -1
 		if sprite:
 			sprite.invalidate_cache()
@@ -364,13 +367,18 @@ func set_xy(x: float, y: float) -> void:
 	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
 		var position_values := fenced_position(x, y)
 		x = position_values[0]; y = position_values[1]
-	var previous := Vector2(scratch_x, scratch_y)
-	_moving_pair = true
-	scratch_x = x
-	scratch_y = y
-	_moving_pair = false
 	if pen_comp and pen_comp.pen_is_down:
+		var previous := Vector2(scratch_x, scratch_y)
+		_moving_pair = true
+		scratch_x = x
+		scratch_y = y
+		_moving_pair = false
 		pen_comp.move(self, previous)
+	else:
+		_moving_pair = true
+		scratch_x = x
+		scratch_y = y
+		_moving_pair = false
 
 func fenced_position(x: float, y: float) -> Array:
 	if not texture or size_percent == 0: return [x, y]
@@ -420,6 +428,8 @@ func set_sprite_size(value: float) -> void:
 
 func set_sprite_visible(value: bool) -> void:
 	if self == stage: return
+	if visible == value:
+		return
 	visible = value
 	if value:
 		if sprite and sprite._material_dirty:
@@ -482,7 +492,52 @@ func pen_color(value: Variant) -> void:
 func pen_legacy(value: float, hue: bool, relative: bool) -> void:
 	_ensure_pen().set_legacy(value, hue, relative)
 
+func _get_stamp_meta(idx: int) -> Array:
+	if _stamp_meta.has(idx):
+		return _stamp_meta[idx]
+	var tex: Texture2D = costume_texture(idx)
+	if tex == null:
+		return []
+	var outfit: Array = outfits[idx]
+	var tex_size := tex.get_size()
+	var base_off := tex_size * 0.5 - Vector2(outfit[1], outfit[2])
+	var inv_res := 1.0 / float(outfit[3])
+	var entry := [tex, tex_size, base_off, inv_res]
+	_stamp_meta[idx] = entry
+	return entry
+
 func pen_stamp() -> void:
+	var pen = clock.get_pen()
+	if pen.cpu_ink == null and not pen.trace_enabled and sprite != null and not outfits.is_empty():
+		var meta := _get_stamp_meta(costume)
+		if meta.is_empty():
+			return
+		var ghost_alpha: float = sprite._ghost_alpha
+		if ghost_alpha <= 0.0:
+			pen.has_ink = true
+			pen._invalidate_gpu_cache()
+			clock.mark_redraw(true)
+			return
+		var pos := Vector2(clock.stage_width * 0.5 + scratch_x, clock.stage_height * 0.5 - scratch_y)
+		var sc: float = size_percent * 0.01 * float(meta[3])
+		var xf: Transform2D
+		if style == "all around" and heading != 90.0:
+			xf = Transform2D(deg_to_rad(heading - 90.0), Vector2(sc, sc), 0.0, pos)
+		else:
+			xf = Transform2D(Vector2(sc, 0.0), Vector2(0.0, sc), pos)
+		var flip_h_val: bool = style == "left-right" and heading < 0.0
+		var off: Vector2 = meta[2]
+		if flip_h_val:
+			off = Vector2(-off.x, off.y)
+		var shader_params: Array
+		if sprite._has_non_ghost:
+			var eff: Dictionary = sprite.effects
+			shader_params = [sprite._hue_eff, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, sprite._bri_eff, eff.ghost, meta[1] * float(meta[3])]
+		else:
+			shader_params = _EMPTY_PARAMS
+		pen.stamp_direct(meta[0], xf, off, sprite.centered, flip_h_val, sprite.flip_v, ghost_alpha, shader_params)
+		clock.mark_redraw(true)
+		return
 	_ensure_pen().stamp(self)
 
 func set_xy_fast(x: float, y: float) -> void:
@@ -490,15 +545,20 @@ func set_xy_fast(x: float, y: float) -> void:
 	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
 		set_xy(x, y)
 		return
-	var previous := Vector2(scratch_x, scratch_y)
-	_moving_pair = true
-	scratch_x = x
-	scratch_y = y
-	_moving_pair = false
 	if pen_comp and pen_comp.pen_is_down:
+		var previous := Vector2(scratch_x, scratch_y)
+		_moving_pair = true
+		scratch_x = x
+		scratch_y = y
+		_moving_pair = false
 		pen_comp.move(self, previous)
-	elif clock and visible:
-		clock.mark_redraw()
+	else:
+		_moving_pair = true
+		scratch_x = x
+		scratch_y = y
+		_moving_pair = false
+		if clock and visible:
+			clock.mark_redraw()
 
 func pen_draw_segment(x0: float, y0: float, x1: float, y1: float) -> void:
 	if _setup_complete and self == stage: return

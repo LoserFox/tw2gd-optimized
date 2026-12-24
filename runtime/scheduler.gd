@@ -242,7 +242,9 @@ func _dispatch_broadcast(jobs: Array, message: String) -> void:
 	# Signal callbacks never execute the user handlers immediately. Ordered
 	# enqueuing preserves front/back layer order, clone and restart behavior.
 	for actor in _reverse_actors():
-		jobs.append_array(actor.broadcast_hat(message))
+		var added: Array = actor.broadcast_hat(message)
+		if not added.is_empty():
+			jobs.append_array(added)
 
 func trigger_key(key: String) -> void:
 	for actor in _reverse_actors():
@@ -302,21 +304,40 @@ func remove_clone(actor: Node, job) -> void:
 	mark_redraw()
 
 func _sync_layers() -> void:
+	_layers_dirty = true
+	_reversed_dirty = true
+
+func flush_layers() -> void:
+	if not _layers_dirty:
+		return
+	var stage_node = actors[0] if not actors.is_empty() else null
 	var level := 0
 	for actor in executable_actors:
-		if actor != actors[0]:
-			actor.z_index = level
+		if actor != stage_node:
+			if actor.z_index != level:
+				actor.z_index = level
 			level += 1
-	_reversed_dirty = true
+	_layers_dirty = false
 
 func move_layer(actor, front: bool) -> void:
 	if actor == actors[0]:
 		return
-	executable_actors.erase(actor)
+	var n := executable_actors.size()
+	if n <= 2:
+		mark_redraw()
+		return
 	if front:
+		if executable_actors[n - 1] == actor:
+			mark_redraw()
+			return
+		executable_actors.erase(actor)
 		executable_actors.append(actor)
 	else:
-		executable_actors.insert(1,actor)
+		if executable_actors[1] == actor:
+			mark_redraw()
+			return
+		executable_actors.erase(actor)
+		executable_actors.insert(1, actor)
 	_sync_layers()
 	mark_redraw()
 

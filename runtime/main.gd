@@ -24,6 +24,14 @@ var analytic_collision := false
 var analytic_hits := 0
 var analytic_fallbacks := 0
 var analytic_fallback_reasons: Dictionary = {}
+var _layers_dirty := false
+var _trace_mode := false
+var _trace_behavior := false
+var _trace_visual := false
+var _trace_flags_ready := false
+
+func flush_layers() -> void:
+	_layers_dirty = false
 
 # Avoid replaying a backlog of expensive Pen draws before presenting one frame.
 # Leave headless tools and other projects embedding the scene alone.
@@ -60,16 +68,25 @@ func _physics_process(_delta: float) -> void:
 	_observe()
 
 func _observe() -> void:
+	if _layers_dirty:
+		flush_layers()
 	refresh_monitors()
 	for actor in actors:
-		actor.refresh()
-	if "--trace" in OS.get_cmdline_user_args():
+		if actor.visible or actor.speech_comp != null:
+			actor.refresh()
+	if not _trace_flags_ready:
+		var uargs := OS.get_cmdline_user_args()
+		_trace_mode = "--trace" in uargs
+		_trace_behavior = "--trace-behavior" in uargs
+		_trace_visual = "--trace-visual" in uargs
+		_trace_flags_ready = true
+	if _trace_mode:
 		var states := []
 		for actor in actors:
 			states.append(actor.snapshot())
 		print("TW2GD ", JSON.stringify([frame, states], "", true, true))
 
-	if "--trace-behavior" in OS.get_cmdline_user_args():
+	if _trace_behavior:
 		var behavior := []
 		for actor in actors:
 			behavior.append({"name":actor.scratch_name, "state":actor.snapshot(),
@@ -77,7 +94,7 @@ func _observe() -> void:
 				"costume":actor.costume, "effects":actor.effects})
 		print("TW2GD_BEHAVIOR ", JSON.stringify([frame, behavior], "", true, true))
 
-	if "--trace-visual" in OS.get_cmdline_user_args():
+	if _trace_visual:
 		var visual := []
 		for actor in actors:
 			visual.append([actor.effects, actor.pen_is_down, actor.pen_diameter])

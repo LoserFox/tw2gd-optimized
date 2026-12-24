@@ -11,10 +11,18 @@ var effects := {"color": 0.0, "fisheye": 0.0, "whirl": 0.0, "pixelate": 0.0, "mo
 var outfit_is_svg := false
 var _cached_costume_index := -1
 var _cached_texture: Texture2D
+var _cached_tex_size := Vector2.ZERO
+var _cached_sparse := Vector2i.ZERO
+var _cached_trim := Vector4i(0, 0, 0, 0)
 var _sparse_size := Vector2i.ZERO
 var _trim_rect := Vector4i(0, 0, 0, 0)
 var _material_dirty := false
 var _effects_zero := true
+var _ghost_alpha := 1.0
+var _has_non_ghost := false
+var _has_warp := false
+var _hue_eff := 0.0
+var _bri_eff := 0.0
 static var _axes := {}
 
 static func _axis(length: int, vertical: bool) -> Texture2D:
@@ -63,27 +71,37 @@ func invalidate_cache() -> void:
 
 func apply_costume(actor, outfit: Array, costume_index: int) -> void:
 	outfit_is_svg = outfit[5] if outfit.size() > 5 else false
-	if _cached_costume_index != costume_index or _cached_texture == null:
+	var changed := _cached_costume_index != costume_index or _cached_texture == null
+	if changed:
 		_cached_costume_index = costume_index
 		_cached_texture = actor.costume_texture(costume_index)
-	texture = _cached_texture
+		if _cached_texture != null:
+			_cached_tex_size = _cached_texture.get_size()
+			_cached_sparse = Vector2i(_cached_tex_size) if _cached_texture.has_meta(&"sparse_sheet") else Vector2i.ZERO
+			_cached_trim = _cached_texture.get_meta(&"trim_rect") if _cached_texture.has_meta(&"trim_rect") else Vector4i(0, 0, 0, 0)
+		else:
+			_cached_tex_size = Vector2.ZERO
+			_cached_sparse = Vector2i.ZERO
+			_cached_trim = Vector4i(0, 0, 0, 0)
+	if texture != _cached_texture:
+		texture = _cached_texture
 	if texture == null:
 		return
-	var sparse := Vector2i(texture.get_size()) if texture.has_meta(&"sparse_sheet") else Vector2i.ZERO
-	var trim: Vector4i = texture.get_meta(&"trim_rect") if texture.has_meta(&"trim_rect") else Vector4i(0, 0, 0, 0)
-	if sparse != _sparse_size or trim != _trim_rect:
-		_sparse_size = sparse
-		_trim_rect = trim
+	if _cached_sparse != _sparse_size or _cached_trim != _trim_rect:
+		_sparse_size = _cached_sparse
+		_trim_rect = _cached_trim
 		if actor.visible:
 			_sync_material(actor, "", false)
 			_material_dirty = false
 		else:
 			_material_dirty = true
-	offset = texture.get_size() * 0.5 - Vector2(outfit[1], outfit[2])
+	var off := _cached_tex_size * 0.5 - Vector2(outfit[1], outfit[2])
 	if flip_h:
-		offset.x *= -1
+		off.x = -off.x
+	if offset != off:
+		offset = off
 	if not _material_dirty and material is ShaderMaterial and material != shared_brightness_material():
-		material.set_shader_parameter("logical_skin_size", texture.get_size() / float(outfit[3]))
+		material.set_shader_parameter("logical_skin_size", _cached_tex_size / float(outfit[3]))
 
 func flush_material(actor) -> void:
 	if _material_dirty:
@@ -102,6 +120,20 @@ func set_effect(actor, effect: String, value: float, relative := false) -> void:
 		return
 	effects[effect] = next_val
 	_effects_zero = false
+	if effect == "ghost":
+		_ghost_alpha = 1.0 - next_val / 100.0
+	else:
+		if effect == "color":
+			_hue_eff = next_val
+		elif effect == "brightness":
+			_bri_eff = next_val
+		_has_warp = (
+			effects.fisheye != 0.0
+			or effects.whirl != 0.0
+			or effects.pixelate != 0.0
+			or effects.mosaic != 0.0
+		)
+		_has_non_ghost = _has_warp or _hue_eff != 0.0 or _bri_eff != 0.0
 	if actor.visible:
 		_material_dirty = false
 		_sync_material(actor, effect, true)
@@ -148,6 +180,11 @@ func clear_effects(actor) -> void:
 	for effect in effects:
 		effects[effect] = 0.0
 	_effects_zero = true
+	_ghost_alpha = 1.0
+	_has_non_ghost = false
+	_has_warp = false
+	_hue_eff = 0.0
+	_bri_eff = 0.0
 	if actor.visible:
 		_material_dirty = false
 		_sync_material(actor, "", false)
