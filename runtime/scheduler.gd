@@ -11,6 +11,8 @@ class ScriptThread extends RefCounted:
 	var stopped := false
 	var restarted := false
 	var is_sync := false
+	var is_stepper := false
+	var pc := 0
 	var deadline := 0
 	var waiting: Array = []
 	var fuel := 2000000
@@ -72,7 +74,7 @@ func mark_redraw(force := false) -> void:
 	if force or renderer_semantics:
 		redraw_requested = true
 
-func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sync := false):
+func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sync := false, is_stepper := false):
 	var by_site: Variant = _thread_index.get(actor)
 	if by_site != null:
 		var idx: int = by_site.get(site, -1)
@@ -88,6 +90,7 @@ func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sy
 					job.site = site
 					job.callback = callback
 					job.is_sync = is_sync
+					job.is_stepper = is_stepper
 					previous.restarted = true
 					if previous != current_thread:
 						cancel_thread(previous)
@@ -98,6 +101,7 @@ func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sy
 	job.site = site
 	job.callback = callback
 	job.is_sync = is_sync
+	job.is_stepper = is_stepper
 	var new_idx := threads.size()
 	threads.append(job)
 	if by_site == null:
@@ -133,7 +137,14 @@ func _step(job: ScriptThread) -> bool:
 	current_thread = job
 	job.state = 1
 	job.fuel = 2000000
-	if old_state == 0:
+	if job.is_stepper:
+		if job.callback.call(job):
+			if active(job) and job.state == 1:
+				job.state = 2
+		else:
+			job.state = 5
+			job.waiting.clear()
+	elif old_state == 0:
 		if job.is_sync:
 			job.callback.call(job)
 			job.state = 5
@@ -237,6 +248,11 @@ func yield_thread(job: ScriptThread) -> void:
 	await job.wake
 	if job.restarted:
 		job.stopped = true
+
+func sleep_thread(job: ScriptThread, seconds: float) -> void:
+	job.deadline = frame + maxi(1, ceili(seconds * Engine.physics_ticks_per_second))
+	job.state = 3
+	mark_redraw(true)
 
 func wait_thread_seconds(job: ScriptThread, seconds: float, warp := false) -> void:
 	if not active(job):

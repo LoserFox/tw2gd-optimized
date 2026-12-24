@@ -339,7 +339,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   let reuseCounts = new Map<string, number>();
   let reuseActive = false;
   let loopTemps = new Map<string, string>();
-  const finish = () => owner.variant && !commands.has(owner.variant) ? 'return ""' : 'return';
+  let stepperMode = false;
+  const finish = () => stepperMode ? 'return false' : (owner.variant && !commands.has(owner.variant) ? 'return ""' : 'return');
   function containsReporter(node) {
     if (!node || typeof node !== 'object') return false;
     if (node.opcode === 'procedures.call' && node.type !== undefined) return true;
@@ -1597,11 +1598,34 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           emit('say_message(' + expr(a.message) + ', ' + literal(b.opcode.slice(6)) + ')');
           break;
         case 'looks.show':
-          emit('set_sprite_visible(true)');
+        case 'looks.hide': {
+          // Dead-store elimination: if the immediately following statement is
+          // an if/else whose branches unconditionally overwrite visibility
+          // before any visibility-observing op, this toggle is dead.
+          const isVisPureExpr = (node: any): boolean => {
+            if (!node || typeof node !== 'object') return true;
+            if (Array.isArray(node)) return node.every(isVisPureExpr);
+            if (node.opcode === 'sensing.touching' || node.opcode === 'sensing.touchingColor' ||
+                node.opcode === 'sensing.colorTouchingColor' || node.opcode === 'procedures.call') return false;
+            return Object.values(node).every(isVisPureExpr);
+          };
+          const overwritesVis = (blkList: any[]): boolean => {
+            if (!blkList || !blkList.length) return false;
+            const first = blkList[0];
+            if (first.opcode === 'looks.show' || first.opcode === 'looks.hide') return true;
+            if (first.opcode === 'control.if' && isVisPureExpr(first.inputs?.condition)) {
+              return overwritesVis(first.inputs.whenTrue?.blocks) && overwritesVis(first.inputs.whenFalse?.blocks);
+            }
+            return false;
+          };
+          const nxt = blocks[index + 1];
+          if (nxt?.opcode === 'control.if' && isVisPureExpr(nxt.inputs?.condition) &&
+              overwritesVis(nxt.inputs.whenTrue?.blocks) && overwritesVis(nxt.inputs.whenFalse?.blocks)) {
+            break;
+          }
+          emit(b.opcode === 'looks.show' ? 'set_sprite_visible(true)' : 'set_sprite_visible(false)');
           break;
-        case 'looks.hide':
-          emit('set_sprite_visible(false)');
-          break;
+        }
         case 'looks.setSize':
           emit(`set_sprite_size(${expr(a.size)})`);
           break;
@@ -1706,6 +1730,64 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   }
   const monitorGlue = readability.formatData ? lines.splice(glueStart) : [];
   const syncHatFns = new Set<string>();
+  const stepperHatFns = new Set<string>();
+  const YIELDING_COMPAT = new Set([
+    'sound_playuntildone', 'looks_sayforsecs', 'looks_thinkforsecs',
+    'looks_switchbackdroptoandwait', 'sensing_askandwait',
+    'sound_seteffectto', 'sound_changeeffectby', 'sound_setvolumeto', 'sound_changevolumeby',
+  ]);
+  const hasYieldingExpr = (node: any): boolean => {
+    if (!node || typeof node !== 'object') return false;
+    if (Array.isArray(node)) return node.some(hasYieldingExpr);
+    if (node.opcode === 'procedures.call') {
+      const p = procs.get(node.inputs?.variant);
+      if (!p || p.yields) return true;
+    }
+    return Object.values(node).some(hasYieldingExpr);
+  };
+  const hasHatYield = (blks: any[]): boolean => {
+    for (const b of blks || []) {
+      const op = b.opcode;
+      if (op === 'control.while' || op === 'control.repeat' || op === 'control.wait' ||
+          op === 'control.waitUntil' || op === 'event.broadcastAndWait' ||
+          op === 'motion.glide' || op === 'motion.glideTo' || op === 'sensing.ask') return true;
+      if (op === 'control.for' && b.yields) return true;
+      if (op === 'procedures.call') {
+        const p = procs.get(b.inputs?.variant);
+        if (!p || p.yields) return true;
+      }
+      if (op === 'compat' && YIELDING_COMPAT.has(b.inputs?.opcode)) return true;
+      if (b.inputs) {
+        for (const [k, v] of Object.entries(b.inputs)) {
+          if (k !== 'whenTrue' && k !== 'whenFalse' && k !== 'do' && hasYieldingExpr(v)) return true;
+        }
+      }
+      if (op === 'control.if') {
+        if (hasHatYield(b.inputs.whenTrue?.blocks) || hasHatYield(b.inputs.whenFalse?.blocks)) return true;
+      }
+    }
+    return false;
+  };
+  const isStepperCompatible = (blks: any[]): boolean => {
+    for (const b of blks || []) {
+      const op = b.opcode;
+      if (op === 'control.while') {
+        if (containsReporter(b.inputs.condition) || hasYieldingExpr(b.inputs.condition)) return false;
+        if (hasHatYield(b.inputs.do?.blocks)) return false;
+      } else if (op === 'control.waitUntil') {
+        if (containsReporter(b.inputs.condition) || hasYieldingExpr(b.inputs.condition)) return false;
+      } else if (op === 'control.wait') {
+        if (containsReporter(b.inputs.seconds) || hasYieldingExpr(b.inputs.seconds)) return false;
+      } else if (op === 'control.if') {
+        if (containsReporter(b.inputs.condition) || hasYieldingExpr(b.inputs.condition)) return false;
+        if (!isStepperCompatible(b.inputs.whenTrue?.blocks) || !isStepperCompatible(b.inputs.whenFalse?.blocks)) return false;
+      } else if (hasHatYield([b])) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const isConstTrue = (cond: any): boolean => cond?.opcode === 'constant' && cond.inputs?.value === true;
   for (const s of [...t.scripts, ...procs.values()]) {
     tempFloat.clear();
     tempNonNaN.clear();
@@ -1750,11 +1832,13 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       lines.push('', '# '+(s.variant?'Procedure: ':'Event: ')+quote(label)+(s.warp?' (warp)':''));
       metadata.functions.push({name:fn,source:s.id,variant:s.variant,event:s.event,line:lines.length+2,contextFree:free.has(s.variant),parameters:s.args});
     }
+    let bodyToEmit = s.event === 'event_whengreaterthan' && scheduled ? s.body.slice(1) : s.body;
+    const useStepper = scheduled && !s.variant && !probe && hasHatYield(bodyToEmit) && isStepperCompatible(bodyToEmit);
     const argName = symbols();
     params = s.args.map((a,i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
     lines.push(
       '',
-      `func ${fn}(${[...(context(s.variant)?['_ctx']:[]),...params.map((p, i) => p + (numericArg(s.variant,i) ? ': float' : ': Variant'))].join(', ')}) -> ${s.variant && !commands.has(s.variant) ? 'Variant' : 'void'}:`,
+      `func ${fn}(${[...(context(s.variant)?['_ctx']:[]),...params.map((p, i) => p + (numericArg(s.variant,i) ? ': float' : ': Variant'))].join(', ')}) -> ${useStepper ? 'bool' : (s.variant && !commands.has(s.variant) ? 'Variant' : 'void')}:`,
     );
     const capture = (kind) =>
       lines.push(
@@ -1799,42 +1883,193 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         }
       }
     }
-    let bodyToEmit = s.event === 'event_whengreaterthan' && scheduled ? s.body.slice(1) : s.body;
-    if (liftPlan.enabled && !probe && s.variant && liftPlan.positioners.has(s.variant)) {
-      const isNativeTrig = (node: any) => Boolean(
-        operatorMap && operators.functionMode === 'trial' && operators.proven.has(operatorMap.nodes.get(node))
-      );
-      const rawCache = findTrigCacheVars(s.body, isNativeTrig);
-      if (rawCache.size) {
-        const allocated = new Map<string, TrigCacheSpec>();
-        for (const [k, spec] of rawCache) {
-          nextTrigSlot++;
-          const slot = nextTrigSlot;
-          allocated.set(k, { ...spec, slot });
-          trigCacheDecls.push(
-            `var _trig_ang_${slot}: float = NAN`,
-            `var _trig_cos_${slot}: float = 1.0`,
-            `var _trig_sin_${slot}: float = 0.0`,
-          );
+    if (useStepper) {
+      stepperHatFns.add(fn);
+      stepperMode = true;
+      const isPureForever = bodyToEmit.length === 1 && bodyToEmit[0].opcode === 'control.while' && isConstTrue(bodyToEmit[0].inputs.condition);
+      if (isPureForever) {
+        stack(bodyToEmit[0].inputs.do.blocks, 1);
+        lines.push('    return true');
+      } else {
+        const states: Array<{ id: number; emit: () => void }> = [];
+        let nextStateId = 0;
+        const allocState = () => {
+          const id = nextStateId++;
+          const slot = { id, emit: () => {} };
+          states.push(slot);
+          return slot;
+        };
+        const emitTransfer = (pc: number, indent: string) => {
+          if (pc < 0) lines.push(indent + 'return false');
+          else lines.push(indent + `_ctx.pc = ${pc}`, indent + 'continue');
+        };
+        const condExpr = (c: any, indent: string) => {
+          exprEmit = (line) => lines.push(indent + line);
+          const text = readability.formatData ? statementExpr(expr(c)) : expr(c);
+          exprEmit = null;
+          return text;
+        };
+        const compileSeq = (blks: any[], startIdx: number, contPc: number): number => {
+          const slot = allocState();
+          let firstYield = -1;
+          for (let i = startIdx; i < blks.length; i++) {
+            if (hasHatYield([blks[i]])) { firstYield = i; break; }
+          }
+          if (firstYield < 0) {
+            slot.emit = () => {
+              knownFloatVars.clear();
+              const slice = blks.slice(startIdx);
+              if (slice.length) stack(slice, 4);
+              emitTransfer(contPc, '                ');
+            };
+            return slot.id;
+          }
+          const pre = blks.slice(startIdx, firstYield);
+          const yb = blks[firstYield];
+          const hasAfter = firstYield + 1 < blks.length;
+          const afterPc = hasAfter ? compileSeq(blks, firstYield + 1, contPc) : contPc;
+          if (yb.opcode === 'control.while') {
+            const loopSlot = pre.length ? allocState() : slot;
+            const emitLoop = () => {
+              knownFloatVars.clear();
+              if (isConstTrue(yb.inputs.condition)) {
+                stack(yb.inputs.do.blocks, 4);
+                lines.push('                return true');
+              } else {
+                const c = condExpr(yb.inputs.condition, '                ');
+                lines.push(`                if ${c}:`);
+                stack(yb.inputs.do.blocks, 5);
+                lines.push('                    return true');
+                emitTransfer(afterPc, '                ');
+              }
+            };
+            loopSlot.emit = emitLoop;
+            if (pre.length) {
+              slot.emit = () => {
+                knownFloatVars.clear();
+                stack(pre, 4);
+                emitTransfer(loopSlot.id, '                ');
+              };
+            }
+            return slot.id;
+          }
+          if (yb.opcode === 'control.waitUntil') {
+            const waitSlot = pre.length ? allocState() : slot;
+            const emitWait = () => {
+              knownFloatVars.clear();
+              const c = yb.inputs.condition;
+              const cond = readability.collapseCasts && c.opcode === 'op.not'
+                ? condExpr(c.inputs.operand, '                ')
+                : `not (${condExpr(c, '                ')})`;
+              lines.push(`                if ${cond}:`);
+              lines.push('                    return true');
+              emitTransfer(afterPc, '                ');
+            };
+            waitSlot.emit = emitWait;
+            if (pre.length) {
+              slot.emit = () => {
+                knownFloatVars.clear();
+                stack(pre, 4);
+                emitTransfer(waitSlot.id, '                ');
+              };
+            }
+            return slot.id;
+          }
+          if (yb.opcode === 'control.wait') {
+            let resumePc = afterPc;
+            if (resumePc < 0) {
+              const doneSlot = allocState();
+              doneSlot.emit = () => { lines.push('                return false'); };
+              resumePc = doneSlot.id;
+            }
+            slot.emit = () => {
+              knownFloatVars.clear();
+              if (pre.length) stack(pre, 4);
+              exprEmit = (line) => lines.push('                ' + line);
+              const secs = expr(yb.inputs.seconds);
+              exprEmit = null;
+              lines.push(`                clock.sleep_thread(_ctx, ${secs})`);
+              lines.push(`                _ctx.pc = ${resumePc}`);
+              lines.push('                return true');
+            };
+            return slot.id;
+          }
+          // control.if containing at least one yielding branch
+          const wt = yb.inputs.whenTrue?.blocks || [];
+          const wf = yb.inputs.whenFalse?.blocks || [];
+          const truePc = hasHatYield(wt) ? compileSeq(wt, 0, afterPc) : -2;
+          const falsePc = hasHatYield(wf) ? compileSeq(wf, 0, afterPc) : -2;
+          slot.emit = () => {
+            knownFloatVars.clear();
+            if (pre.length) stack(pre, 4);
+            const c = condExpr(yb.inputs.condition, '                ');
+            lines.push(`                if ${c}:`);
+            if (truePc >= 0) {
+              emitTransfer(truePc, '                    ');
+            } else {
+              if (wt.length) stack(wt, 5);
+              emitTransfer(afterPc, '                    ');
+            }
+            if (falsePc >= 0 || wf.length) {
+              lines.push('                else:');
+              if (falsePc >= 0) {
+                emitTransfer(falsePc, '                    ');
+              } else {
+                stack(wf, 5);
+                emitTransfer(afterPc, '                    ');
+              }
+            } else {
+              emitTransfer(afterPc, '                ');
+            }
+          };
+          return slot.id;
+        };
+        compileSeq(bodyToEmit, 0, -1);
+        lines.push('    while true:', '        match _ctx.pc:');
+        for (const st of states) {
+          lines.push(`            ${st.id}:`);
+          st.emit();
         }
-        trigCacheByProc.set(s.variant, allocated);
-        activeTrigCache = allocated;
-        emitTrigCachePrelude(allocated);
+        lines.push('            _:', '                return false', '    return false');
       }
-    }
-    if (liftPlan.enabled && !probe && s.variant && liftPlan.deadInitialTurns.has(s.variant)) {
-      const dirConst = liftPlan.deadInitialTurns.get(s.variant)!;
-      lines.push(`    if clock.renderer_semantics and clock.renderer_fencing: turn_to(${literal(dirConst)})`);
-      foldedInitialDir = dirConst;
-      bodyToEmit = bodyToEmit.slice(1);
-    }
-    stack(bodyToEmit);
-    foldedInitialDir = null;
-    activeTrigCache = null;
-    if (probe) capture(s.variant ? 'exit' : 'done');
-    if (s.variant && !commands.has(s.variant)) lines.push('    return ""');
-    if (!s.variant && !lines.slice(scriptBodyStart).some((l) => /\bawait\b/.test(l))) {
-      syncHatFns.add(fn);
+      stepperMode = false;
+    } else {
+      if (liftPlan.enabled && !probe && s.variant && liftPlan.positioners.has(s.variant)) {
+        const isNativeTrig = (node: any) => Boolean(
+          operatorMap && operators.functionMode === 'trial' && operators.proven.has(operatorMap.nodes.get(node))
+        );
+        const rawCache = findTrigCacheVars(s.body, isNativeTrig);
+        if (rawCache.size) {
+          const allocated = new Map<string, TrigCacheSpec>();
+          for (const [k, spec] of rawCache) {
+            nextTrigSlot++;
+            const slot = nextTrigSlot;
+            allocated.set(k, { ...spec, slot });
+            trigCacheDecls.push(
+              `var _trig_ang_${slot}: float = NAN`,
+              `var _trig_cos_${slot}: float = 1.0`,
+              `var _trig_sin_${slot}: float = 0.0`,
+            );
+          }
+          trigCacheByProc.set(s.variant, allocated);
+          activeTrigCache = allocated;
+          emitTrigCachePrelude(allocated);
+        }
+      }
+      if (liftPlan.enabled && !probe && s.variant && liftPlan.deadInitialTurns.has(s.variant)) {
+        const dirConst = liftPlan.deadInitialTurns.get(s.variant)!;
+        lines.push(`    if clock.renderer_semantics and clock.renderer_fencing: turn_to(${literal(dirConst)})`);
+        foldedInitialDir = dirConst;
+        bodyToEmit = bodyToEmit.slice(1);
+      }
+      stack(bodyToEmit);
+      foldedInitialDir = null;
+      activeTrigCache = null;
+      if (probe) capture(s.variant ? 'exit' : 'done');
+      if (s.variant && !commands.has(s.variant)) lines.push('    return ""');
+      if (!s.variant && !lines.slice(scriptBodyStart).some((l) => /\bawait\b/.test(l))) {
+        syncHatFns.add(fn);
+      }
     }
   }
   // Emit lifted position-only (__pos) and segment-direct (__seg) procedure
@@ -1981,7 +2216,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   if (monitorGlue.length) lines.push('', '# Runtime variable lookup, monitors and snapshots', ...monitorGlue);
   if (readability.sourceMap) lines.push('', '# Runtime event registration and clone plumbing');
   const callHat = (site,fn,restart) => scheduled ?
-    `clock.enqueue(self, ${quote(site)}, ${broadcasts?fn:`Callable(self,${quote(fn)})`}, ${restart}${syncHatFns.has(fn) ? ', true' : ''})` : `${fn}()`;
+    `clock.enqueue(self, ${quote(site)}, ${broadcasts?fn:`Callable(self,${quote(fn)})`}, ${restart}${syncHatFns.has(fn) ? ', true' : stepperHatFns.has(fn) ? ', false, true' : ''})` : `${fn}()`;
   lines.push('', 'func green_flag() -> void:',
     ...(flags.length ? flags.map(([site,fn])=>'    '+callHat(site,fn,true)) : ['    pass']), '');
   lines.push('func key_hat(key: String) -> void:');
@@ -2004,7 +2239,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         list.push([site, fn]);
       }
       if (kind === 'broadcast') {
-        lines.push(`func get_broadcast_keys() -> Array:`, `    return [${[...grouped.keys()].map((k) => literal(k)).join(', ')}]`, '');
+        lines.push(`const _BROADCAST_KEYS: Array = [${[...grouped.keys()].map((k) => literal(k)).join(', ')}]`, '');
+        lines.push(`func get_broadcast_keys() -> Array:`, `    return _BROADCAST_KEYS`, '');
         lines.push(`func enqueue_broadcast(message: String, jobs: Array) -> void:`, '    match message:');
         for (const [key, list] of grouped) {
           lines.push(`        ${literal(key)}:`, '            var job: Variant');
