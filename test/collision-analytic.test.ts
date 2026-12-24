@@ -193,16 +193,40 @@ func _process(_delta: float) -> bool:
 	pen.clear_ink()
 	probe.set_effect("fisheye", 50.0, false)
 	probe.set_xy(0.0, 0.0)
-	pen.stamp(probe)
+	probe.pen_stamp()
 	probe.clear_effects()
 	_cmp(probe, targets, "stamp_fisheye", diffs)
 
-	# 6. Occlusion by non-matching stamp in front of matching stroke -> fallback
+	# 6. Exact opaque stamp occlusion in front of matching stroke -> resolves analytically
+	hits_before = root_node.analytic_hits
 	pen.clear_ink()
 	pen.stroke(Vector2(-30.0, 0.0), Vector2(30.0, 0.0), 10.0, Color(1, 1, 1, 1))
 	probe.set_xy(0.0, 0.0)
-	pen.stamp(probe)
-	_cmp(probe, targets, "occluded_by_stamp", diffs)
+	probe.set_sprite_size(250.0)
+	probe.pen_stamp()
+	probe.set_sprite_size(100.0)
+	var stamp_occl_res := _cmp(probe, targets, "occluded_by_stamp_exact", diffs)
+	var stamp_occl_analytic_hit: bool = root_node.analytic_hits > hits_before
+
+	# 7. Semi-transparent stamp over non-matching black box -> resolves analytically via 1D blend segment
+	hits_before = root_node.analytic_hits
+	pen.clear_ink()
+	pen.stroke(Vector2(-30.0, 0.0), Vector2(30.0, 0.0), 30.0, Color(0, 0, 0, 1))
+	probe.set_effect("ghost", 50.0, false)
+	probe.set_xy(0.0, 0.0)
+	probe.pen_stamp()
+	probe.clear_effects()
+	var semi_seg_res := _cmp(probe, targets, "translucent_stamp_over_black", diffs)
+	var semi_seg_analytic_hit: bool = root_node.analytic_hits > hits_before
+
+	# 8. Semi-transparent stamp over matching white stroke -> triggers translucent_stamp fallback
+	pen.clear_ink()
+	pen.stroke(Vector2(-30.0, 0.0), Vector2(30.0, 0.0), 10.0, Color(1, 1, 1, 1))
+	probe.set_effect("ghost", 50.0, false)
+	probe.set_xy(0.0, 0.0)
+	probe.pen_stamp()
+	probe.clear_effects()
+	_cmp(probe, targets, "translucent_stamp_over_target", diffs)
 
 	print("ANALYTIC_TEST ", JSON.stringify({
 		"diffs": diffs,
@@ -215,6 +239,10 @@ func _process(_delta: float) -> bool:
 		"white_analytic_hit": white_analytic_hit,
 		"diag_res": diag_res,
 		"boundary_fb": boundary_fb,
+		"stamp_occl_res": stamp_occl_res,
+		"stamp_occl_analytic_hit": stamp_occl_analytic_hit,
+		"semi_seg_res": semi_seg_res,
+		"semi_seg_analytic_hit": semi_seg_analytic_hit,
 	}))
 	quit()
 	return true
@@ -241,7 +269,11 @@ func _process(_delta: float) -> bool:
     assert.ok((res.reasons.color_quant || 0) >= 1, 'Expected color_quant fallback');
     assert.ok((res.reasons.actor_warp || 0) >= 1, 'Expected actor_warp fallback');
     assert.ok((res.reasons.stamp_warp || 0) >= 1, 'Expected stamp_warp fallback');
-    assert.ok((res.reasons.occluded_by_stamp || 0) >= 1, 'Expected occluded_by_stamp fallback');
+    assert.deepEqual(res.stamp_occl_res, [false, false, false]);
+    assert.equal(res.stamp_occl_analytic_hit, true, 'Opaque stamp occluding target stroke should resolve analytically');
+    assert.deepEqual(res.semi_seg_res, [false, false, false]);
+    assert.equal(res.semi_seg_analytic_hit, true, 'Semi-transparent non-matching stamp over black should resolve analytically');
+    assert.ok((res.reasons.translucent_stamp || 0) + (res.reasons.occluded_by_stroke || 0) >= 1, 'Expected translucent_stamp or occluded_by_stroke fallback');
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
