@@ -1,6 +1,6 @@
 import twEnums from 'scratch-vm/src/compiler/enums.js';
 const { InputType } = twEnums;
-import { numericParameters, contextFreeProcedures, commandProcedures, numericArgumentUse } from './analysis.ts';
+import { numericParameters, contextFreeProcedures, commandProcedures, numericArgumentUse, canonicalIntString } from './analysis.ts';
 import {specs as functionSpecs,foldDegrees} from './native-functions.ts';
 import {ops as operatorSymbols,names as operatorNames,operatorSites,reviewId,operationDescription} from './operators.ts';
 import { wrapLines, namespaceMath } from './readability.ts';
@@ -171,6 +171,72 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     const n = Number(s);
     return Number.isFinite(n) && Math.abs(n) < 1e100 ? n : null;
   };
+  const knownFloatVars = new Set<string>();
+  const procLocalWrites = new Map<string, Set<string>>();
+  {
+    const computeWrites = (variant: string, visiting = new Set<string>()): Set<string> | null => {
+      if (procLocalWrites.has(variant)) return procLocalWrites.get(variant)!;
+      if (!free.has(variant) || visiting.has(variant)) return null;
+      const p = procs.get(variant);
+      if (!p) return null;
+      visiting.add(variant);
+      const written = new Set<string>();
+      const scan = (node: any): boolean => {
+        if (!node || typeof node !== 'object') return true;
+        if (Array.isArray(node)) return node.every(scan);
+        if (node.opcode === 'var.set' || node.opcode === 'control.for') {
+          const v = node.inputs?.variable;
+          if (v && v.scope !== 'stage') written.add(String(v.id));
+        } else if (node.opcode === 'procedures.call') {
+          const sub = computeWrites(node.inputs.variant, visiting);
+          if (!sub) return false;
+          for (const id of sub) written.add(id);
+        }
+        return Object.values(node).every(scan);
+      };
+      const ok = scan(p.body);
+      visiting.delete(variant);
+      if (!ok) return null;
+      procLocalWrites.set(variant, written);
+      return written;
+    };
+    for (const p of t.procedures) computeWrites(p.variant);
+  }
+  const invalidateKnownForCall = (variant: string) => {
+    const writes = procLocalWrites.get(variant);
+    if (writes) {
+      for (const id of writes) knownFloatVars.delete(id);
+    } else {
+      knownFloatVars.clear();
+    }
+  };
+  const isCaselessNonNumericString = (v: any): boolean => {
+    if (typeof v !== 'string') return false;
+    if (v === '') return true;
+    if (v.includes('\t')) return false;
+    if (v.toLowerCase() !== v.toUpperCase()) return false;
+    if (/^[0-9.+\-]+$/.test(v)) return false;
+    const trimmed = v.trim();
+    if (trimmed !== '' && !Number.isNaN(Number(trimmed))) return false;
+    return true;
+  };
+  const smallIntConst = (node: any): number | null => {
+    if (!node || node.opcode !== 'constant') return null;
+    const v = node.inputs?.value;
+    if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 9) return v;
+    if (typeof v === 'string' && /^[0-9]$/.test(v)) return Number(v);
+    return null;
+  };
+  const isSimpleRead = (node: any): boolean =>
+    Boolean(node && (node.opcode === 'var.get' || node.opcode === 'procedures.argument' || node.opcode === 'temporary'));
+  const isStaticString = (node: any): boolean => {
+    if (!node || typeof node !== 'object') return false;
+    const op = node.opcode;
+    if (op === 'constant') return typeof node.inputs?.value === 'string';
+    return op === 'cast.toString' || op === 'op.join' || op === 'op.letterOf' ||
+      op === 'looks.costumeName' || op === 'looks.backdropName' || op === 'sensing.answer' ||
+      op === 'list.contents';
+  };
   const isStaticFloat = (x, allowCast = true): boolean => {
     if (!x || typeof x !== 'object') return false;
     const raw = allowCast && x.opcode === 'cast.toNumber' ? x.inputs?.target : x;
@@ -182,7 +248,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       return false;
     }
     if (op === 'temporary') return tempFloat.has(a.name);
-    if (op === 'var.get') return Boolean(types?.stable(t, a.variable));
+    if (op === 'var.get') return Boolean(types?.stable(t, a.variable) || (a.variable.scope !== 'stage' && knownFloatVars.has(String(a.variable.id))));
     if (op === 'procedures.argument') return Boolean(numericArg(owner?.variant, a.index));
     if (op === 'cast.toNumber') {
       if (a.target?.opcode === 'constant' && finiteStringConst(a.target.inputs?.value) !== null) return true;
@@ -309,11 +375,20 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       if (value.opcode) {
         const info = pureInfoOf(value);
         if (info) counts.set(info.key, (counts.get(info.key) || 0) + 1);
+        if (value.opcode === 'control.if') {
+          walk(value.inputs?.condition);
+          for (const b of value.inputs?.whenTrue?.blocks || []) walk(b);
+          for (const b of value.inputs?.whenFalse?.blocks || []) walk(b);
+          return;
+        }
       }
       for (const [key, child] of Object.entries(value))
         if (key !== 'blocks' && key !== 'variable') walk(child);
     }
-    for (const block of blocks || []) walk(block.inputs);
+    for (const block of blocks || []) {
+      if (block.opcode === 'control.if') walk(block);
+      else walk(block.inputs);
+    }
     return counts;
   }
   // Loop-invariant expressions may move before the loop only when nothing in
@@ -472,6 +547,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       // one only needs a second use. Compare the saved work, not just weight.
       if (info.weight * ((reuseCounts.get(info.key) || 0) - 1) >= 2) {
         const source = rawExpr(node);
+        // Never emit a redundant alias temp for an already-trivial identifier or literal.
+        if (/^[A-Za-z0-9_.\u0080-\uffff]+$/.test(source)) return source;
         const temp = name('reuse_', node.opcode.startsWith('op.') ? node.opcode.slice(3) : 'value');
         const isFl = isFloatResult(node);
         exprEmit(`var ${temp}${isFl ? ': float' : ''} = ${source}`);
@@ -597,7 +674,11 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             case 'op.asin':case 'op.acos':case 'op.atan':return `rad_to_deg(${spec.name}(${x}))`;
             case 'op.mod':return `fmod(${x}, ${y})`;
             case 'op.length':return `float((${x}).length())`;
-            case 'op.letterOf':return `(${y}).substr(int(number(${x})) - 1, 1)`;
+            case 'op.letterOf': {
+              const idxNode = a.letter.opcode === 'cast.toInteger' ? a.letter.inputs.target : a.letter;
+              const idxExpr = isStaticFloat(idxNode) ? x : `number(${x})`;
+              return `(${y}).substr(int(${idxExpr}) - 1, 1)`;
+            }
             case 'list.get':return `list_get(${x}, ${y})`;
             case 'list.indexOf':return `float(${x}.find(${y}) + 1)`;
             case 'list.contains':return `${x}.has(${y})`;
@@ -635,6 +716,35 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     const cmp = { 'op.less': '<', 'op.greater': '>', 'op.equals': '==' };
     if (Object.hasOwn(cmp, op)) {
       if(readability.collapseCasts&&isStaticFloat(a.left,false)&&isStaticFloat(a.right,false))return `(${expr(a.left)} ${cmp[op]} ${expr(a.right)})`;
+      if (op === 'op.equals' && readability.collapseCasts && operators.mode !== 'probe' && !containsReporter(node)) {
+        // Exact inline fast path for caseless non-numeric string literals ("", " ", "@", "左", "疯狂模式", ...).
+        const tryConstStr = (other, cNode) => {
+          if (cNode?.opcode !== 'constant' || !isCaselessNonNumericString(cNode.inputs?.value)) return null;
+          const cLit = literal(cNode.inputs.value);
+          if (isStaticString(other)) return `(${expr(other)} == ${cLit})`;
+          if (isSimpleRead(other)) {
+            if (isFloatResult(other)) return 'false';
+            const ox = expr(other);
+            return `(${ox} is String and ${ox} == ${cLit})`;
+          }
+          return null;
+        };
+        const fastStr = tryConstStr(a.left, a.right) ?? tryConstStr(a.right, a.left);
+        if (fastStr) return fastStr;
+        // Exact inline fast path for small integer constants 0..9 against a simple Variant read.
+        const trySmallInt = (other, cNode) => {
+          if (!isSimpleRead(other)) return null;
+          const k = smallIntConst(cNode);
+          if (k === null) return null;
+          const ox = expr(other);
+          if (isFloatResult(other)) return `(${ox} == ${k}.0)`;
+          const strGuard = k === 0 ? `${ox} is String and ${ox}.length() <= 1 and ${ox} != "\\t"` : `${ox} is String and ${ox}.length() <= 1`;
+          const fb = readability.arithmeticHelpers ? `scratch_equal(${ox}, ${k}.0)` : `compare(${ox}, ${k}.0) == 0`;
+          return `((${ox} == ${k}.0) if ${ox} is float else ((${ox} == "${k}") if ${strGuard} else ${fb}))`;
+        };
+        const fastInt = trySmallInt(a.left, a.right) ?? trySmallInt(a.right, a.left);
+        if (fastInt) return fastInt;
+      }
       if(readability.arithmeticHelpers)return `scratch_${({ 'op.less':'less','op.greater':'greater','op.equals':'equal'})[op]}(${expr(a.left)}, ${expr(a.right)})`;
       return `compare(${expr(a.left)}, ${expr(a.right)}) ${cmp[op]} 0`;
     }
@@ -792,12 +902,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         return error(a.opcode || op);
     }
   }
-  function stack(blocks, depth = 1) {
+  function stack(blocks, depth = 1, inheritCache = false) {
     const yieldCode = scheduled ? 'await clock.yield_thread(_ctx)' : 'await clock.tick';
     const indent = '    '.repeat(depth);
     const emit = (s) => lines.push(indent + s);
     const outerCache = reuseCache, outerCounts = reuseCounts, outerActive = reuseActive;
-    reuseCache = new Map();
+    reuseCache = inheritCache ? new Map(outerCache) : new Map();
     reuseCounts = countPure(blocks);
     reuseActive = true;
     const emittedBefore = lines.length;
@@ -824,6 +934,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       if (activeSegCallNodes?.has(b)) {
         emit(procCall(a, false, activeSegCallNodes.get(b)!));
         reuseCache.clear();
+        invalidateKnownForCall(a.variant);
         continue;
       }
       if (liftPlan.enabled && !probe && !skipVisualInVariant && !positionFnOverride) {
@@ -831,6 +942,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         if (procSeg) {
           emit(procCall(procSeg.callBlock.inputs, false, procSeg.visualDeadAfter ? '__seg' : '__seg_vis'));
           reuseCache.clear();
+          invalidateKnownForCall(procSeg.callBlock.inputs.variant);
           index = procSeg.endIndex;
           continue;
         }
@@ -854,12 +966,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if (posInfo) {
             emit(procCall(a, false, '__pos'));
             reuseCache.clear();
+            invalidateKnownForCall(a.variant);
             continue;
           }
           const moverPos = canUseMoverPos(blocks, index, b, liftPlan, owner?.variant || null, liftConts);
           if (moverPos) {
             emit(procCall(a, false, '__pos'));
             reuseCache.clear();
+            invalidateKnownForCall(a.variant);
             continue;
           }
         }
@@ -959,13 +1073,20 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const test = colorTest(b);
           if (test) colorReads.delete(test);
           const savedFoldDir = foldedInitialDir;
+          const savedKnown = new Set(knownFloatVars);
           liftConts.push({ kind: 'seq', blocks, index: index + 1 });
-          stack(a.whenTrue.blocks, depth + 1);
+          stack(a.whenTrue.blocks, depth + 1, true);
+          const afterTrue = new Set(knownFloatVars);
+          knownFloatVars.clear();
+          for (const k of savedKnown) knownFloatVars.add(k);
           if (a.whenFalse.blocks.length) {
             foldedInitialDir = savedFoldDir;
             emit('else:');
-            stack(a.whenFalse.blocks, depth + 1);
+            stack(a.whenFalse.blocks, depth + 1, true);
           }
+          const afterFalse = new Set(knownFloatVars);
+          knownFloatVars.clear();
+          for (const k of afterTrue) if (afterFalse.has(k)) knownFloatVars.add(k);
           liftConts.pop();
           foldedInitialDir = null;
           break;
@@ -1008,11 +1129,16 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             } else emit(`while ${readability.formatData?statementExpr(expr(a.condition)):expr(a.condition)}:`);
           }
           if (scheduled && owner.warp && !a.warpTimer) emit('    if not clock.consume_fuel(_ctx): '+finish());
+          const loopEff = loopEffects(a.do.blocks);
+          if (willYield || loopEff.unsafe || loopEff.unknown) knownFloatVars.clear();
+          else for (const id of loopEff.written) knownFloatVars.delete(id);
           const savedSegBatch = activeSegBatch;
           if (batchVar) activeSegBatch = batchVar;
           liftConts.push({ kind: 'loop', blocks, index: index + 1, loopBody: a.do.blocks });
           stack(a.do.blocks, depth + 1);
           liftConts.pop();
+          if (willYield || loopEff.unsafe || loopEff.unknown) knownFloatVars.clear();
+          else for (const id of loopEff.written) knownFloatVars.delete(id);
           activeSegBatch = savedSegBatch;
           if (scheduled && owner.warp && a.warpTimer) {
             emit('    if clock.warp_stuck():');
@@ -1049,7 +1175,9 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           emit(`    ${loop} += 1`);
           emit(`    ${ref(a.variable)} = float(${loop})`);
           if (!b.yields) emit('    if not clock.consume_fuel(_ctx): '+finish());
+          knownFloatVars.clear();
           stack(a.do.blocks,depth+1);
+          knownFloatVars.clear();
           if (b.yields) { emit('    '+yieldCode); emit('    if _ctx.stopped: '+finish()); }
             loopTemps = savedTemps;
           break;
@@ -1057,6 +1185,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         case 'control.wait':
           emit(scheduled ? `await clock.wait_thread_seconds(_ctx, ${expr(a.seconds)}, ${owner.warp})` : `await clock.wait_seconds(${expr(a.seconds)})`);
           if (scheduled) emit('if _ctx.stopped: '+finish());
+          knownFloatVars.clear();
           break;
         case 'control.waitUntil':
           if (containsReporter(a.condition)) {
@@ -1069,6 +1198,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           else emit(`while not (${expr(a.condition)}):`);
           emit('    '+yieldCode);
           if (scheduled) emit('    if _ctx.stopped: '+finish());
+          knownFloatVars.clear();
           break;
         case 'control.stopScript':
           // TurboWarp stop-this-script normally returns from a custom
@@ -1100,7 +1230,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             const call=`${sender}(${expr(a.broadcast)})`;
             emit(wait?`await clock.wait_threads(_ctx, ${call})`:call);
           }
-          if(wait)emit('if _ctx.stopped: '+finish());
+          if(wait) { emit('if _ctx.stopped: '+finish()); knownFloatVars.clear(); }
           break;
         }
         case 'control.createClone':
@@ -1114,6 +1244,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         case 'procedures.call':
           emit(procCall(a,false));
           if(context(a.variant)) emit('if _ctx.stopped: '+finish());
+          invalidateKnownForCall(a.variant);
           break;
         case 'procedures.return':
           if(owner.variant) emit('return '+expr(a.value));
@@ -1139,15 +1270,28 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const sign={'op.add':'+','op.subtract':'-','op.multiply':'*','op.divide':'/'}[value.opcode];
           const selfRead=sign && read?.opcode==='var.get' && read.inputs.variable.id===a.variable.id && read.inputs.variable.scope===a.variable.scope && !containsReporter(value.inputs.right);
           const directTrial=operators.mode==='trial'&&operatorMap&&operators.proven.has(operatorMap.nodes.get(value));
-          if(selfRead && directTrial && types?.stable(t,a.variable) && !containsReporter(value)) {
+          const coercedInt = (readability.typedState && types?.numeric(t, a.variable) && value.opcode === 'constant')
+            ? canonicalIntString(value.inputs.value) : null;
+          let assignsFiniteFloat = false;
+          if(coercedInt !== null) {
+            emit(`${ref(a.variable)} = ${literal(coercedInt)}`);
+            assignsFiniteFloat = true;
+          } else if(selfRead && directTrial && types?.stable(t,a.variable) && !containsReporter(value)) {
             explainReviewed(operatorMap.nodes.get(value));
             const right=value.inputs.right;
             emit(`${ref(a.variable)} ${sign}= ${statementExpr(expr(right))}`);
+            assignsFiniteFloat = true;
           } else if(operators.mode!=='probe' && readability.collapseCasts && selfRead && types?.stable(t,a.variable) && isStaticFloat(value.inputs.right)) {
             emit(`${ref(a.variable)} ${sign}= ${statementExpr(expr(value.inputs.right))}`);
+            assignsFiniteFloat = true;
           } else {
+            assignsFiniteFloat = isStaticFloat(value, false);
             const generated=expr(value);
             emit(`${ref(a.variable)} = ${readability.formatData?statementExpr(generated):generated}`);
+          }
+          if (a.variable.scope !== 'stage') {
+            if (assignsFiniteFloat) knownFloatVars.add(String(a.variable.id));
+            else knownFloatVars.delete(String(a.variable.id));
           }
           break;
         }
@@ -1260,6 +1404,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             if (scheduled && wait) emit('if _ctx.stopped: '+finish());
           }
           else error(a.opcode, 'Unsupported TW compatibility operation');
+          knownFloatVars.clear();
           break;
         }
         case 'motion.setRotationStyle':
@@ -1348,10 +1493,13 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
 
   if (readability.sourceMap) lines.push('# Scratch variables (original scope and declaration order)');
   for (const v of t.vars) {
-    const head = `var ${locals.get(v.id)}: ${v.type === 'list' ? 'Array' : (readability.typedState && types?.numericOwn(t,v.id)?'float':'Variant')} = `;
-    if (readability.formatData && Array.isArray(v.value) && literal(v.value).length > 100) {
-      lines.push(head+'[', ...v.value.map(x=>'    '+literal(x)+','), ']');
-    } else lines.push(head+literal(v.value));
+    const isNumOwn = readability.typedState && types?.numericOwn(t, v.id);
+    const head = `var ${locals.get(v.id)}: ${v.type === 'list' ? 'Array' : (isNumOwn ? 'float' : 'Variant')} = `;
+    const initVal = (isNumOwn && typeof v.value === 'string' && canonicalIntString(v.value) !== null)
+      ? canonicalIntString(v.value) : v.value;
+    if (readability.formatData && Array.isArray(initVal) && literal(initVal).length > 100) {
+      lines.push(head+'[', ...initVal.map(x=>'    '+literal(x)+','), ']');
+    } else lines.push(head+literal(initVal));
   }
   const trigDeclAnchor = lines.length;
   const outfits = t.costumes.map(
@@ -1419,6 +1567,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   const monitorGlue = readability.formatData ? lines.splice(glueStart) : [];
   for (const s of [...t.scripts, ...procs.values()]) {
     tempFloat.clear();
+    knownFloatVars.clear();
     owner = s;
     exprEmit = null;
     current = s.id;
@@ -1586,6 +1735,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         ]]);
       }
       for (const [suffix, posFn, skipVis, fallbackLines] of variantsToEmit) {
+        tempFloat.clear();
+        knownFloatVars.clear();
         lines.push('', `func ${s.fn}${suffix}(${sigParams}) -> void:`);
         lines.push('    if clock.renderer_semantics and clock.renderer_fencing:');
         lines.push(...fallbackLines);

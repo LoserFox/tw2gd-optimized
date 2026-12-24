@@ -103,6 +103,17 @@ function isFiniteConstValue(v: any): boolean {
   return typeof v === 'number' && Number.isFinite(v) && Math.abs(v) < 1e100;
 }
 
+// Canonical integer strings ("0", "1", "-5", ...) have identical behavior to
+// float64 in every Scratch numeric, string (sMath.text(1.0) == "1"), boolean,
+// and comparison operation — differing ONLY in name-sensitive sinks (costume,
+// backdrop, sound, sprite-target names, or list items that may flow there).
+export function canonicalIntString(v: any): number | null {
+  if (typeof v !== 'string') return null;
+  if (!/^-?(?:0|[1-9]\d{0,14})$/.test(v)) return null;
+  const n = Number(v);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 function isNonZeroFiniteConstNode(node: any): boolean {
   if (!node || typeof node !== 'object') return false;
   const raw = node.opcode === 'cast.toNumber' ? node.inputs?.target : node;
@@ -131,15 +142,105 @@ function stateTypes(targets) {
       for (let i = 0; i < p.args.length; i++) paramCalls.set(paramKey(t, p.variant, i), []);
     }
   }
+  const nameSensitiveVars = new Set<any>();
+  const nameSensitiveParams = new Set<string>();
+  const varNumericUse = new Set<any>();
+  const varCopyEdges: Array<{dst: any, src: any}> = [];
+  const paramToVarEdges: Array<{dst: any, param: string}> = [];
+  const varToParamEdges: Array<{param: string, src: any}> = [];
+  const paramToParamEdges: Array<{dst: string, src: string}> = [];
+
+  function markTaintedExpr(node, t, ownerVariant) {
+    if (!node || typeof node !== 'object') return;
+    if (node.opcode === 'var.get') {
+      const r = ref(t, node.inputs.variable);
+      if (r) nameSensitiveVars.add(r);
+      return;
+    }
+    if (node.opcode === 'procedures.argument' && ownerVariant != null) {
+      nameSensitiveParams.add(paramKey(t, ownerVariant, node.inputs.index));
+      return;
+    }
+    for (const child of Object.values(node)) markTaintedExpr(child, t, ownerVariant);
+  }
+
+  function recordNumericRead(node, t) {
+    if (!node || typeof node !== 'object') return;
+    if (node.opcode === 'var.get') {
+      const r = ref(t, node.inputs.variable);
+      if (r) varNumericUse.add(r);
+    }
+  }
+
+  const NAME_SENSITIVE_FIELDS: Record<string, string[]> = {
+    'looks.switchCostume': ['costume'],
+    'looks.switchBackdrop': ['backdrop'],
+    'control.createClone': ['target'],
+    'sensing.touching': ['object'],
+    'sensing.distance': ['target'],
+    'sensing.of': ['object'],
+    'sensing.of.var': ['object'],
+    'sensing.of.volume': ['object'],
+    'sensing.of.x': ['object'],
+    'sensing.of.y': ['object'],
+    'sensing.of.direction': ['object'],
+    'sensing.of.size': ['object'],
+    'sensing.of.costumeNumber': ['object'],
+    'sensing.of.costumeName': ['object'],
+    'list.add': ['item'],
+    'list.instert': ['item'],
+    'list.replace': ['item'],
+    'procedures.return': ['value'],
+  };
+
   function walk(value,t,ownerVariant) {
     if(!value||typeof value!=='object')return;
-    if(value.opcode==='var.set')ref(t,value.inputs.variable)?.writes.push({value:value.inputs.value,t,ownerVariant});
-    if(value.opcode==='control.for')ref(t,value.inputs.variable)?.writes.push({value:{opcode:'constant',inputs:{value:0},type:InputType.NUMBER},t,ownerVariant});
-    if(value.opcode==='procedures.call') {
+    const op = value.opcode;
+    if(op==='var.set') {
+      const dst = ref(t, value.inputs.variable);
+      const rhs = value.inputs.value;
+      dst?.writes.push({value:rhs,t,ownerVariant});
+      if (dst && rhs?.opcode === 'var.get') {
+        const src = ref(t, rhs.inputs.variable);
+        if (src) varCopyEdges.push({dst, src});
+      } else if (dst && rhs?.opcode === 'procedures.argument' && ownerVariant != null) {
+        paramToVarEdges.push({dst, param: paramKey(t, ownerVariant, rhs.inputs.index)});
+      }
+    }
+    if(op==='control.for') {
+      const r = ref(t, value.inputs.variable);
+      r?.writes.push({value:{opcode:'constant',inputs:{value:0},type:InputType.NUMBER},t,ownerVariant});
+      if (r) varNumericUse.add(r);
+    }
+    if(op==='procedures.call') {
       const args = value.inputs.arguments || [];
       for (let i = 0; i < args.length; i++) {
-        paramCalls.get(paramKey(t, value.inputs.variant, i))?.push({t, ownerVariant, arg: args[i]});
+        const pk = paramKey(t, value.inputs.variant, i);
+        paramCalls.get(pk)?.push({t, ownerVariant, arg: args[i]});
+        if (args[i]?.opcode === 'var.get') {
+          const src = ref(t, args[i].inputs.variable);
+          if (src) varToParamEdges.push({param: pk, src});
+        } else if (args[i]?.opcode === 'procedures.argument' && ownerVariant != null) {
+          paramToParamEdges.push({dst: pk, src: paramKey(t, ownerVariant, args[i].inputs.index)});
+        }
       }
+    }
+    if (op && Object.hasOwn(NAME_SENSITIVE_FIELDS, op)) {
+      for (const f of NAME_SENSITIVE_FIELDS[op]) markTaintedExpr(value.inputs?.[f], t, ownerVariant);
+    }
+    if (op === 'compat') {
+      const cop = value.inputs?.opcode;
+      const cin = value.inputs?.inputs || {};
+      if (cop === 'sound_play' || cop === 'sound_playuntildone') markTaintedExpr(cin.SOUND_MENU, t, ownerVariant);
+      else if (cop === 'motion_goto' || cop === 'motion_glideto') markTaintedExpr(cin.TO, t, ownerVariant);
+      else if (cop === 'motion_pointtowards') markTaintedExpr(cin.TOWARDS, t, ownerVariant);
+      else if (cop === 'looks_switchbackdroptoandwait') markTaintedExpr(cin.BACKDROP, t, ownerVariant);
+    }
+    if (op === 'cast.toNumber') recordNumericRead(value.inputs?.target, t);
+    if (op === 'op.equals' || op === 'op.less' || op === 'op.greater') {
+      const l = value.inputs?.left, r = value.inputs?.right;
+      if (l?.opcode === 'constant' && typeof l.inputs?.value === 'number') recordNumericRead(r, t);
+      if (r?.opcode === 'constant' && typeof r.inputs?.value === 'number') recordNumericRead(l, t);
     }
     for(const child of Object.values(value))walk(child,t,ownerVariant);
   }
@@ -147,24 +248,45 @@ function stateTypes(targets) {
     for(const s of t.scripts)walk(s.body,t,null);
     for(const p of t.procedures)walk(p.body,t,p.variant);
   }
-  const numeric=new Set([...records.values()].filter(r=>r.v.type!=='list'&&typeof r.v.value==='number'));
-  const stable=new Set([...numeric].filter(r=>isFiniteConstValue(r.v.value)));
+  // Propagate name-sensitivity backward through variable copies and calls.
+  let taintChanged = true;
+  while (taintChanged) {
+    taintChanged = false;
+    for (const {dst, src} of varCopyEdges) {
+      if (nameSensitiveVars.has(dst) && !nameSensitiveVars.has(src)) { nameSensitiveVars.add(src); taintChanged = true; }
+    }
+    for (const {dst, param} of paramToVarEdges) {
+      if (nameSensitiveVars.has(dst) && !nameSensitiveParams.has(param)) { nameSensitiveParams.add(param); taintChanged = true; }
+    }
+    for (const {param, src} of varToParamEdges) {
+      if (nameSensitiveParams.has(param) && !nameSensitiveVars.has(src)) { nameSensitiveVars.add(src); taintChanged = true; }
+    }
+    for (const {dst, src} of paramToParamEdges) {
+      if (nameSensitiveParams.has(dst) && !nameSensitiveParams.has(src)) { nameSensitiveParams.add(src); taintChanged = true; }
+    }
+  }
+  const canCoerceInt = (r) => {
+    if (nameSensitiveVars.has(r)) return false;
+    return typeof r.v.value === 'number' || varNumericUse.has(r);
+  };
+  const numeric=new Set([...records.values()].filter(r=>r.v.type!=='list'&&(typeof r.v.value==='number'||(canCoerceInt(r)&&canonicalIntString(r.v.value)!==null))));
+  const stable=new Set([...numeric].filter(r=>isFiniteConstValue(r.v.value)||(canCoerceInt(r)&&canonicalIntString(r.v.value)!==null)));
   const numericParams=new Set([...paramCalls.entries()].filter(([,calls])=>calls.length>0).map(([k])=>k));
   const stableParams=new Set(numericParams);
 
-  function isNumericExpr(node, t, ownerVariant): boolean {
+  function isNumericExpr(node, t, ownerVariant, allowCanonicalStr = false): boolean {
     if (!node || typeof node !== 'object') return false;
     const op = node.opcode, a = node.inputs;
     if (op === 'var.get') return numeric.has(ref(t, a.variable));
-    if (op === 'constant') return typeof a.value === 'number';
+    if (op === 'constant') return typeof a.value === 'number' || (allowCanonicalStr && canonicalIntString(a.value) !== null);
     if (op === 'procedures.argument') return ownerVariant != null && numericParams.has(paramKey(t, ownerVariant, a.index));
     return Boolean(node.type && (node.type & ~InputType.NUMBER_OR_NAN) === 0);
   }
 
-  function isFiniteExpr(node, t, ownerVariant): boolean {
+  function isFiniteExpr(node, t, ownerVariant, allowCanonicalStr = false): boolean {
     if (!node || typeof node !== 'object') return false;
     const op = node.opcode, a = node.inputs;
-    if (op === 'constant') return isFiniteConstValue(a.value);
+    if (op === 'constant') return isFiniteConstValue(a.value) || (allowCanonicalStr && canonicalIntString(a.value) !== null);
     if (op === 'var.get') return stable.has(ref(t, a.variable));
     if (op === 'procedures.argument') return ownerVariant != null && stableParams.has(paramKey(t, ownerVariant, a.index));
     if (op === 'cast.toNumber') {
@@ -200,14 +322,15 @@ function stateTypes(targets) {
   while (changed) {
     changed = false;
     for (const r of numeric) {
-      if (r.writes.some(w => !isNumericExpr(w.value, w.t, w.ownerVariant))) {
+      const coerce = canCoerceInt(r);
+      if (r.writes.some(w => !isNumericExpr(w.value, w.t, w.ownerVariant, coerce))) {
         numeric.delete(r);
         changed = true;
       }
     }
     for (const k of numericParams) {
       const calls = paramCalls.get(k)!;
-      if (calls.some(c => !isNumericExpr(c.arg, c.t, c.ownerVariant))) {
+      if (calls.some(c => !isNumericExpr(c.arg, c.t, c.ownerVariant, false))) {
         numericParams.delete(k);
         changed = true;
       }
@@ -219,14 +342,15 @@ function stateTypes(targets) {
   while (changed) {
     changed = false;
     for (const r of stable) {
-      if (r.writes.some(w => !isFiniteExpr(w.value, w.t, w.ownerVariant))) {
+      const coerce = canCoerceInt(r);
+      if (r.writes.some(w => !isFiniteExpr(w.value, w.t, w.ownerVariant, coerce))) {
         stable.delete(r);
         changed = true;
       }
     }
     for (const k of stableParams) {
       const calls = paramCalls.get(k)!;
-      if (calls.some(c => !isFiniteExpr(c.arg, c.t, c.ownerVariant))) {
+      if (calls.some(c => !isFiniteExpr(c.arg, c.t, c.ownerVariant, false))) {
         stableParams.delete(k);
         changed = true;
       }
