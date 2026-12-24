@@ -484,6 +484,9 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 		elif effect == "color":
 			if sprite._hue_eff == value:
 				return
+		elif effect == "whirl" or effect == "fisheye":
+			if sprite.effects[effect] == value:
+				return
 	_ensure_sprite().set_effect(self, effect, value, relative)
 
 func clear_effects() -> void:

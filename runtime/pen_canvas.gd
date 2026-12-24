@@ -76,6 +76,7 @@ var param_material: ShaderMaterial
 var param_map: Dictionary = {}
 var param_count := 0
 var param_dirty := false
+var _param_cache := PackedColorArray()
 
 var b_pts := PackedVector2Array()
 var b_uvs := PackedVector2Array()
@@ -208,6 +209,8 @@ func _ensure_batch_resources() -> void:
 		param_material = ShaderMaterial.new()
 		param_material.shader = BATCH_SHADER
 		param_material.set_shader_parameter("param_tex", param_texture)
+		_param_cache.resize(MAX_PARAM_SLOTS)
+		_param_cache.fill(Color(0, 0, 0, 0))
 		param_dirty = false
 
 func _atlas_lookup(tex: Texture2D) -> Variant:
@@ -256,8 +259,11 @@ func _alloc_param_slot(hue_shift: float, brightness: float, ghost_alpha: float) 
 	var slot := param_count
 	param_count += 1
 	param_map[key] = slot
-	param_image.set_pixel(slot, 0, Color(hue_shift, brightness, ghost_alpha, 1.0))
-	param_dirty = true
+	var c := Color(hue_shift, brightness, ghost_alpha, 1.0)
+	if _param_cache[slot] != c:
+		_param_cache[slot] = c
+		param_image.set_pixel(slot, 0, c)
+		param_dirty = true
 	return slot
 
 func _invalidate_gpu_cache() -> void:
@@ -499,6 +505,89 @@ func _batch_stroke(start: Vector2, finish: Vector2, diameter: float, ink: Color)
 	_b_vlen = base + 4
 	_b_ilen = i_base2 + 6
 
+func _batch_segments(segs: PackedVector2Array, diameter: float, ink: Color) -> void:
+	var n := segs.size()
+	if n < 2:
+		return
+	var seg_count := n >> 1
+	var radius := diameter * 0.5
+	var use8 := diameter <= 4.0
+	var dot_segs := DOT8_SEGMENTS if use8 else DOT_SEGMENTS
+	var c_tab := _dot8_cos if use8 else _dot_cos
+	var s_tab := _dot8_sin if use8 else _dot_sin
+	var dot_tris := dot_segs - 2
+	var dot_add_i := dot_tris * 3
+	# Pre-reserve capacity for the common case (4 verts / 6 idxs per segment).
+	if _b_vlen + seg_count * 4 > b_pts.size() or _b_ilen + seg_count * 6 > b_idxs.size():
+		_batch_ensure(seg_count * 4, seg_count * 6)
+	var i := 0
+	while i + 1 < n:
+		var start := segs[i]
+		var finish := segs[i + 1]
+		i += 2
+		var dx := finish.x - start.x
+		var dy := finish.y - start.y
+		var base := _b_vlen
+		if absf(dx) < 1e-5 and absf(dy) < 1e-5:
+			if base + dot_segs > b_pts.size() or _b_ilen + dot_add_i > b_idxs.size():
+				_batch_ensure(dot_segs, dot_add_i)
+			for j in dot_segs:
+				b_pts[base + j] = Vector2(start.x + c_tab[j] * radius, start.y + s_tab[j] * radius)
+				b_uvs[base + j] = STROKE_UV
+				b_cols[base + j] = ink
+			var i_base := _b_ilen
+			for j in dot_tris:
+				var k := i_base + j * 3
+				b_idxs[k] = base
+				b_idxs[k + 1] = base + j + 1
+				b_idxs[k + 2] = base + j + 2
+			_b_vlen = base + dot_segs
+			_b_ilen = i_base + dot_add_i
+			continue
+		var p0: Vector2
+		var p1: Vector2
+		var p2: Vector2
+		var p3: Vector2
+		if start.y == finish.y:
+			var x_lo := (start.x if start.x < finish.x else finish.x) - radius
+			var x_hi := (finish.x if start.x < finish.x else start.x) + radius
+			var y_lo := start.y - radius
+			var y_hi := start.y + radius
+			p0 = Vector2(x_lo, y_lo); p1 = Vector2(x_hi, y_lo)
+			p2 = Vector2(x_hi, y_hi); p3 = Vector2(x_lo, y_hi)
+		elif start.x == finish.x:
+			var x_lo := start.x - radius
+			var x_hi := start.x + radius
+			var y_lo := (start.y if start.y < finish.y else finish.y) - radius
+			var y_hi := (finish.y if start.y < finish.y else start.y) + radius
+			p0 = Vector2(x_lo, y_lo); p1 = Vector2(x_hi, y_lo)
+			p2 = Vector2(x_hi, y_hi); p3 = Vector2(x_lo, y_hi)
+		else:
+			var inv_len := radius / sqrt(dx * dx + dy * dy)
+			var nx := -dy * inv_len
+			var ny := dx * inv_len
+			p0 = Vector2(start.x + nx, start.y + ny)
+			p1 = Vector2(finish.x + nx, finish.y + ny)
+			p2 = Vector2(finish.x - nx, finish.y - ny)
+			p3 = Vector2(start.x - nx, start.y - ny)
+		if base + 4 > b_pts.size() or _b_ilen + 6 > b_idxs.size():
+			_batch_ensure(4, 6)
+		b_pts[base] = p0; b_pts[base + 1] = p1
+		b_pts[base + 2] = p2; b_pts[base + 3] = p3
+		b_uvs[base] = STROKE_UV; b_uvs[base + 1] = STROKE_UV
+		b_uvs[base + 2] = STROKE_UV; b_uvs[base + 3] = STROKE_UV
+		b_cols[base] = ink; b_cols[base + 1] = ink
+		b_cols[base + 2] = ink; b_cols[base + 3] = ink
+		var i_base2 := _b_ilen
+		b_idxs[i_base2] = base
+		b_idxs[i_base2 + 1] = base + 1
+		b_idxs[i_base2 + 2] = base + 2
+		b_idxs[i_base2 + 3] = base
+		b_idxs[i_base2 + 4] = base + 2
+		b_idxs[i_base2 + 5] = base + 3
+		_b_vlen = base + 4
+		_b_ilen = i_base2 + 6
+
 func _batch_quad(cmd: Array, uv_rect: Rect2, slot: int) -> void:
 	var tex: Texture2D = cmd[1]
 	var xf: Transform2D = cmd[2]
@@ -611,14 +700,7 @@ func _build_draw_list() -> void:
 		if cmd[0] == 0:
 			_batch_stroke(cmd[1], cmd[2], cmd[3], cmd[4])
 		elif cmd[0] == 2:
-			var segs: PackedVector2Array = cmd[1]
-			var diam: float = cmd[2]
-			var col: Color = cmd[3]
-			var i := 0
-			var n := segs.size()
-			while i + 1 < n:
-				_batch_stroke(segs[i], segs[i + 1], diam, col)
-				i += 2
+			_batch_segments(cmd[1], cmd[2], cmd[3])
 		else:
 			var params: Array = cmd[8]
 			var is_warp: bool = not params.is_empty() and (

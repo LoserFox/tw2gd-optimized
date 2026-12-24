@@ -10,6 +10,7 @@ static var _used_rect_cache: Dictionary = {}
 static var _poly_cache: Dictionary = {}
 static var _shape_cache: Dictionary = {}
 static var _tex_summary_cache: Dictionary = {}
+static var _actor_pts_cache: Dictionary = {}
 const ANALYTIC_MAX_TEX_PIXELS := 262144
 const ANALYTIC_MARGIN := 1.25
 
@@ -570,11 +571,35 @@ static func _tex_color_summary(tex: Texture2D) -> Dictionary:
 				else:
 					palette_seen[rgb_id] = true
 					palette.append(Vector3i(r, g, b))
+	var w := img.get_width()
+	var h := img.get_height()
+	var sw := w + 1
+	var sat_nz := PackedInt32Array(); sat_nz.resize(sw * (h + 1))
+	var sat_op := PackedInt32Array(); sat_op.resize(sw * (h + 1))
+	for yy in h:
+		var row_nz := 0
+		var row_op := 0
+		var prev_row := yy * sw
+		var cur_row := (yy + 1) * sw
+		var img_row := yy * w
+		for xx in w:
+			var a := data[(img_row + xx) * 4 + 3]
+			if a != 0:
+				row_nz += 1
+				if a == 255:
+					row_op += 1
+			sat_nz[cur_row + xx + 1] = sat_nz[prev_row + xx + 1] + row_nz
+			sat_op[cur_row + xx + 1] = sat_op[prev_row + xx + 1] + row_op
+	var single_color := (min_r == max_r and min_g == max_g and min_b == max_b and min_r <= max_r)
 	var summary := {
 		"ok": true,
 		"data": data,
-		"w": img.get_width(),
-		"h": img.get_height(),
+		"w": w,
+		"h": h,
+		"sw": sw,
+		"sat_nz": sat_nz,
+		"sat_op": sat_op,
+		"single_color": single_color,
 		"exact_keys": exact_keys,
 		"palette": palette,
 		"small_palette": small_palette,
@@ -906,18 +931,90 @@ static func _analytic_eval_stamp(
 		return "translucent_stamp"
 	var w: int = sp_sum.w
 	var h: int = sp_sum.h
+	var sw: int = sp_sum.sw
+	var sat_nz: PackedInt32Array = sp_sum.sat_nz
+	var sat_op: PackedInt32Array = sp_sum.sat_op
+	var single_color: bool = sp_sum.single_color
+	var sc_r: int = sp_sum.min_r
+	var sc_g: int = sp_sum.min_g
+	var sc_b: int = sp_sum.min_b
 	var data: PackedByteArray = sp_sum.data
 	var tex_size := Vector2(float(w), float(h))
 	var pos := (-tex_size * 0.5 + off) if centered else off
 	var is_opaque_ghost := ghost_alpha >= 0.9999
 	var no_color_eff := col_eff == 0.0 and bri_eff == 0.0
 	var pt_count := actor_pts.size()
+	# O(1) stamp-level SAT precheck across the uncovered actor_pts bounding box.
+	var ixx := inv_xf.x.x; var ixy := inv_xf.x.y
+	var iyx := inv_xf.y.x; var iyy := inv_xf.y.y
+	var iox := inv_xf.origin.x - pos.x; var ioy := inv_xf.origin.y - pos.y
+	var all_tx0 := INF; var all_tx1 := -INF
+	var all_ty0 := INF; var all_ty1 := -INF
 	for p in pt_count:
 		if covered[p] != 0:
 			continue
-		var loc := inv_xf * actor_pts[p]
-		var tx := loc.x - pos.x
-		var ty := loc.y - pos.y
+		var ap := actor_pts[p]
+		var ltx := ap.x * ixx + ap.y * iyx + iox
+		var lty := ap.x * ixy + ap.y * iyy + ioy
+		if flip_h: ltx = tex_size.x - ltx
+		if flip_v: lty = tex_size.y - lty
+		if ltx < all_tx0: all_tx0 = ltx
+		if ltx > all_tx1: all_tx1 = ltx
+		if lty < all_ty0: all_ty0 = lty
+		if lty > all_ty1: all_ty1 = lty
+	if not is_finite(all_tx0):
+		return ""
+	var gix0 := floori(all_tx0 - rad_x)
+	var gix1 := floori(all_tx1 + rad_x)
+	var giy0 := floori(all_ty0 - rad_y)
+	var giy1 := floori(all_ty1 + rad_y)
+	if gix1 < 0 or gix0 >= w or giy1 < 0 or giy0 >= h:
+		return ""
+	var gcx0 := maxi(0, gix0); var gcx1 := mini(w - 1, gix1)
+	var gcy0 := maxi(0, giy0); var gcy1 := mini(h - 1, giy1)
+	var gr0 := gcy0 * sw; var gr1 := (gcy1 + 1) * sw
+	var g_nz := sat_nz[gr1 + gcx1 + 1] - sat_nz[gr0 + gcx1 + 1] - sat_nz[gr1 + gcx0] + sat_nz[gr0 + gcx0]
+	if g_nz == 0:
+		return ""
+	var g_in_bounds := (gix0 >= 0 and gix1 < w and giy0 >= 0 and giy1 < h)
+	var g_area := (gcx1 - gcx0 + 1) * (gcy1 - gcy0 + 1)
+	var g_all_op := g_in_bounds and (sat_op[gr1 + gcx1 + 1] - sat_op[gr0 + gcx1 + 1] - sat_op[gr1 + gcx0] + sat_op[gr0 + gcx0]) == g_area
+	if g_all_op and single_color and is_opaque_ghost and semi_state.is_empty():
+		var gr_lo: int; var gr_hi: int; var gg_lo: int; var gg_hi: int; var gb_lo: int; var gb_hi: int
+		if no_color_eff:
+			gr_lo = sc_r; gr_hi = sc_r; gg_lo = sc_g; gg_hi = sc_g; gb_lo = sc_b; gb_hi = sc_b
+		else:
+			var gec := _apply_stamp_color_eff(sc_r, sc_g, sc_b, col_eff, bri_eff)
+			gr_lo = maxi(0, gec.x - 2); gr_hi = mini(255, gec.x + 2)
+			gg_lo = maxi(0, gec.y - 2); gg_hi = mini(255, gec.y + 2)
+			gb_lo = maxi(0, gec.z - 2); gb_hi = mini(255, gec.z + 2)
+		if (gr_lo & 248) == (gr_hi & 248) and (gg_lo & 248) == (gg_hi & 248) and (gb_lo & 240) == (gb_hi & 240):
+			var gck := color_key(gr_lo, gg_lo, gb_lo)
+			if not remaining_keys.has(gck):
+				uncovered_ref[0] = 0
+				return ""
+		elif not _box_intersects_any_target(gr_lo, gr_hi, gg_lo, gg_hi, gb_lo, gb_hi, remaining_keys, target_rgbs, target_keys_list):
+			uncovered_ref[0] = 0
+			return ""
+	# Precompute uniform-color bounds once if single_color!
+	var sc_r_lo := 0; var sc_r_hi := 0; var sc_g_lo := 0; var sc_g_hi := 0; var sc_b_lo := 0; var sc_b_hi := 0
+	if single_color:
+		if no_color_eff:
+			sc_r_lo = maxi(0, sc_r - 2); sc_r_hi = mini(255, sc_r + 2)
+			sc_g_lo = maxi(0, sc_g - 2); sc_g_hi = mini(255, sc_g + 2)
+			sc_b_lo = maxi(0, sc_b - 2); sc_b_hi = mini(255, sc_b + 2)
+		else:
+			var sec := _apply_stamp_color_eff(sc_r, sc_g, sc_b, col_eff, bri_eff)
+			sc_r_lo = maxi(0, sec.x - 2); sc_r_hi = mini(255, sec.x + 2)
+			sc_g_lo = maxi(0, sec.y - 2); sc_g_hi = mini(255, sec.y + 2)
+			sc_b_lo = maxi(0, sec.z - 2); sc_b_hi = mini(255, sec.z + 2)
+	var skip_color_scan := is_opaque_ghost and semi_state.is_empty() and not _tex_can_match(sp_sum, col_eff, bri_eff, remaining_keys, target_rgbs)
+	for p in pt_count:
+		if covered[p] != 0:
+			continue
+		var ap := actor_pts[p]
+		var tx := ap.x * ixx + ap.y * iyx + iox
+		var ty := ap.x * ixy + ap.y * iyy + ioy
 		if flip_h:
 			tx = tex_size.x - tx
 		if flip_v:
@@ -928,45 +1025,54 @@ static func _analytic_eval_stamp(
 		var iy1 := floori(ty + rad_y)
 		if ix1 < 0 or ix0 >= w or iy1 < 0 or iy0 >= h:
 			continue
-		var any_nz := false
-		var all_op := true
+		var cx0 := maxi(0, ix0); var cx1 := mini(w - 1, ix1)
+		var cy0 := maxi(0, iy0); var cy1 := mini(h - 1, iy1)
+		var pr0 := cy0 * sw; var pr1 := (cy1 + 1) * sw
+		var p_nz := sat_nz[pr1 + cx1 + 1] - sat_nz[pr0 + cx1 + 1] - sat_nz[pr1 + cx0] + sat_nz[pr0 + cx0]
+		if p_nz == 0:
+			continue
+		var p_in_bounds := (ix0 >= 0 and ix1 < w and iy0 >= 0 and iy1 < h)
+		var p_area := (cx1 - cx0 + 1) * (cy1 - cy0 + 1)
+		var all_op := p_in_bounds and (sat_op[pr1 + cx1 + 1] - sat_op[pr0 + cx1 + 1] - sat_op[pr1 + cx0] + sat_op[pr0 + cx0]) == p_area
+		if skip_color_scan and all_op:
+			covered[p] = 1
+			uncovered_ref[0] -= 1
+			if uncovered_ref[0] <= 0:
+				return ""
+			continue
 		var min_r := 255; var max_r := 0
 		var min_g := 255; var max_g := 0
 		var min_b := 255; var max_b := 0
-		for iy in range(iy0, iy1 + 1):
-			if iy < 0 or iy >= h:
-				all_op = false
-				continue
-			var row_off := iy * w
-			for ix in range(ix0, ix1 + 1):
-				if ix < 0 or ix >= w:
-					all_op = false
-					continue
-				var bi := (row_off + ix) * 4
-				var a := data[bi + 3]
-				if a == 0:
-					all_op = false
-					continue
-				any_nz = true
-				if a < 255:
-					all_op = false
-				var r := data[bi]
-				var g := data[bi + 1]
-				var b := data[bi + 2]
-				if r < min_r: min_r = r
-				if r > max_r: max_r = r
-				if g < min_g: min_g = g
-				if g > max_g: max_g = g
-				if b < min_b: min_b = b
-				if b > max_b: max_b = b
-		if not any_nz:
-			continue
-		var exact_uniform := (min_r == max_r and min_g == max_g and min_b == max_b)
+		if single_color:
+			min_r = sc_r; max_r = sc_r
+			min_g = sc_g; max_g = sc_g
+			min_b = sc_b; max_b = sc_b
+		else:
+			for iy in range(cy0, cy1 + 1):
+				var row_off := iy * w
+				for ix in range(cx0, cx1 + 1):
+					var bi := (row_off + ix) * 4
+					if data[bi + 3] == 0:
+						continue
+					var r := data[bi]
+					var g := data[bi + 1]
+					var b := data[bi + 2]
+					if r < min_r: min_r = r
+					if r > max_r: max_r = r
+					if g < min_g: min_g = g
+					if g > max_g: max_g = g
+					if b < min_b: min_b = b
+					if b > max_b: max_b = b
 		var r_lo: int; var r_hi: int
 		var g_lo: int; var g_hi: int
 		var b_lo: int; var b_hi: int
-		if no_color_eff:
-			if exact_uniform and all_op and is_opaque_ghost:
+		if single_color:
+			if no_color_eff and all_op and is_opaque_ghost:
+				r_lo = sc_r; r_hi = sc_r; g_lo = sc_g; g_hi = sc_g; b_lo = sc_b; b_hi = sc_b
+			else:
+				r_lo = sc_r_lo; r_hi = sc_r_hi; g_lo = sc_g_lo; g_hi = sc_g_hi; b_lo = sc_b_lo; b_hi = sc_b_hi
+		elif no_color_eff:
+			if min_r == max_r and min_g == max_g and min_b == max_b and all_op and is_opaque_ghost:
 				r_lo = min_r; r_hi = min_r
 				g_lo = min_g; g_hi = min_g
 				b_lo = min_b; b_hi = min_b
@@ -974,7 +1080,7 @@ static func _analytic_eval_stamp(
 				r_lo = maxi(0, min_r - 2); r_hi = mini(255, max_r + 2)
 				g_lo = maxi(0, min_g - 2); g_hi = mini(255, max_g + 2)
 				b_lo = maxi(0, min_b - 2); b_hi = mini(255, max_b + 2)
-		elif exact_uniform:
+		elif min_r == max_r and min_g == max_g and min_b == max_b:
 			var eff_c := _apply_stamp_color_eff(min_r, min_g, min_b, col_eff, bri_eff)
 			r_lo = maxi(0, eff_c.x - 2); r_hi = mini(255, eff_c.x + 2)
 			g_lo = maxi(0, eff_c.y - 2); g_hi = mini(255, eff_c.y + 2)
@@ -1137,50 +1243,60 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 	var results: Array[bool] = []
 	results.resize(targets.size())
 	results.fill(false)
-	# Collect the actor's opaque pixel centers inside `own` directly from cached RGBA8 bytes.
+	# Collect the actor's opaque pixel centers inside `own` directly from cached RGBA8 bytes (with exact-pose cache).
 	var actor_pts: Array[Vector2] = []
-	var act_sum := _tex_color_summary(actor.texture)
-	var act_inv := make_inverse(matrix(actor))
-	if bool(act_sum.get("ok", false)) and act_inv.size() == 6:
-		var aw: int = act_sum.w
-		var ah: int = act_sum.h
-		var adata: PackedByteArray = act_sum.data
-		var hw: float = clock.stage_width * 0.5
-		var hh: float = clock.stage_height * 0.5
-		var i0 := act_inv[0]; var i1 := act_inv[1]
-		var i2 := act_inv[2]; var i3 := act_inv[3]
-		var i4 := act_inv[4]; var i5 := act_inv[5]
-		var wm1 := float(aw - 1)
-		var hm1 := float(ah - 1)
-		var svg_2x2: bool = actor.outfit_is_svg and (not is_equal_approx(actor.size_percent, 100.0) or fmod(actor.heading, 90.0) != 0.0)
-		var x0_i := int(own.position.x); var x1_i := int(own.end.x)
-		var y0_i := int(own.position.y); var y1_i := int(own.end.y)
-		for y in range(y0_i, y1_i + 1):
-			var sy := hh - float(y)
-			var u_row := 0.5 - (sy * i2 + i4)
-			var v_row := 0.5 + (sy * i3 + i5)
-			for x in range(x0_i, x1_i + 1):
-				var sx := float(x) - hw
-				var u := u_row - sx * i0
-				var v := v_row + sx * i1
-				if absf(u) < 0.000001: u = 0.0
-				if absf(v) < 0.000001: v = 0.0
-				if u < 0.0 or u >= 1.0 or v < 0.0 or v >= 1.0:
-					continue
-				var px := floori(u * wm1)
-				var py := floori(v * hm1)
-				var hit := adata[(py * aw + px) * 4 + 3] > 0
-				if not hit and svg_2x2:
-					if px + 1 < aw and adata[(py * aw + px + 1) * 4 + 3] > 0: hit = true
-					elif py + 1 < ah and adata[((py + 1) * aw + px) * 4 + 3] > 0: hit = true
-					elif px + 1 < aw and py + 1 < ah and adata[((py + 1) * aw + px + 1) * 4 + 3] > 0: hit = true
-				if hit:
-					actor_pts.append(Vector2(float(x) + 0.5, float(y) + 0.5))
+	var act_tex_id: int = actor.texture.get_instance_id() if actor.texture != null else 0
+	var pts_cache_key := [act_tex_id, actor.scratch_x, actor.scratch_y, actor.heading, actor.size_percent, actor.style, own]
+	var act_id: int = actor.get_instance_id()
+	var cached_entry: Variant = _actor_pts_cache.get(act_id)
+	if cached_entry != null and cached_entry[0] == pts_cache_key:
+		actor_pts = cached_entry[1]
 	else:
-		for y in range(int(own.position.y), int(own.end.y) + 1):
-			for x in range(int(own.position.x), int(own.end.x) + 1):
-				if alpha_touch(actor, Vector2(x, y)):
-					actor_pts.append(Vector2(x + 0.5, y + 0.5))
+		var act_sum := _tex_color_summary(actor.texture)
+		var act_inv := make_inverse(matrix(actor))
+		if bool(act_sum.get("ok", false)) and act_inv.size() == 6:
+			var aw: int = act_sum.w
+			var ah: int = act_sum.h
+			var adata: PackedByteArray = act_sum.data
+			var hw: float = clock.stage_width * 0.5
+			var hh: float = clock.stage_height * 0.5
+			var i0 := act_inv[0]; var i1 := act_inv[1]
+			var i2 := act_inv[2]; var i3 := act_inv[3]
+			var i4 := act_inv[4]; var i5 := act_inv[5]
+			var wm1 := float(aw - 1)
+			var hm1 := float(ah - 1)
+			var svg_2x2: bool = actor.outfit_is_svg and (not is_equal_approx(actor.size_percent, 100.0) or fmod(actor.heading, 90.0) != 0.0)
+			var x0_i := int(own.position.x); var x1_i := int(own.end.x)
+			var y0_i := int(own.position.y); var y1_i := int(own.end.y)
+			for y in range(y0_i, y1_i + 1):
+				var sy := hh - float(y)
+				var u_row := 0.5 - (sy * i2 + i4)
+				var v_row := 0.5 + (sy * i3 + i5)
+				for x in range(x0_i, x1_i + 1):
+					var sx := float(x) - hw
+					var u := u_row - sx * i0
+					var v := v_row + sx * i1
+					if absf(u) < 0.000001: u = 0.0
+					if absf(v) < 0.000001: v = 0.0
+					if u < 0.0 or u >= 1.0 or v < 0.0 or v >= 1.0:
+						continue
+					var px := floori(u * wm1)
+					var py := floori(v * hm1)
+					var hit := adata[(py * aw + px) * 4 + 3] > 0
+					if not hit and svg_2x2:
+						if px + 1 < aw and adata[(py * aw + px + 1) * 4 + 3] > 0: hit = true
+						elif py + 1 < ah and adata[((py + 1) * aw + px) * 4 + 3] > 0: hit = true
+						elif px + 1 < aw and py + 1 < ah and adata[((py + 1) * aw + px + 1) * 4 + 3] > 0: hit = true
+					if hit:
+						actor_pts.append(Vector2(float(x) + 0.5, float(y) + 0.5))
+		else:
+			for y in range(int(own.position.y), int(own.end.y) + 1):
+				for x in range(int(own.position.x), int(own.end.x) + 1):
+					if alpha_touch(actor, Vector2(x, y)):
+						actor_pts.append(Vector2(x + 0.5, y + 0.5))
+		if _actor_pts_cache.size() > 64:
+			_actor_pts_cache.clear()
+		_actor_pts_cache[act_id] = [pts_cache_key, actor_pts]
 	if actor_pts.is_empty():
 		clock.analytic_hits += 1
 		return results
