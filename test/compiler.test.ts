@@ -20,7 +20,7 @@ test('real TW lowering including mutation, scopes, variant and block provenance'
   assert.equal(loop.inputs.do.blocks[0].inputs.variant, 'Wadvance %s');
   assert.equal(target.procedures[0].warp, true);
   assert.match(files.get('actors/actor_arrow/actor_arrow.gd'), /arg_distance: float/);
-  assert.match(files.get('actors/actor_arrow/actor_arrow.gd'), /scratch_x \+= arg_distance/);
+  assert.match(files.get('actors/actor_arrow/actor_arrow.gd'), /set_x\(scratch_x \+ arg_distance\)/);
   assert.equal(target.procedures[0].yields, false);
   assert.equal(check.inputs.whenTrue.blocks[0].blockId, 'up');
   assert.match(files.get('actors/actor_arrow/actor_arrow.gd'), /for _i1 in range\(20\):/);

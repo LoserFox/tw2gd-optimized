@@ -221,53 +221,13 @@ var stage
 var clock
 var is_clone := false
 var edge_states := {}
-var _moving_pair := false
 var _setup_complete := false
 var scratch_name := ""
-var scratch_x: float:
-	set(value):
-		if _moving_pair:
-			scratch_x = value
-			return
-		if _setup_complete and self == stage: return
-		if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
-			value = fenced_position(value, scratch_y)[0]
-		if pen_comp and pen_comp.pen_is_down:
-			var previous := Vector2(scratch_x, scratch_y)
-			scratch_x = value
-			pen_comp.move(self, previous)
-		else:
-			scratch_x = value
-			if visible and clock:
-				clock.mark_redraw()
-var scratch_y: float:
-	set(value):
-		if _moving_pair:
-			scratch_y = value
-			return
-		if _setup_complete and self == stage: return
-		if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
-			value = fenced_position(scratch_x, value)[1]
-		if pen_comp and pen_comp.pen_is_down:
-			var previous := Vector2(scratch_x, scratch_y)
-			scratch_y = value
-			pen_comp.move(self, previous)
-		else:
-			scratch_y = value
-			if visible and clock:
-				clock.mark_redraw()
-var heading: float:
-	set(value):
-		heading = value
-		if visible and _setup_complete: clock.mark_redraw()
-var size_percent: float:
-	set(value):
-		size_percent = value
-		if visible and _setup_complete: clock.mark_redraw()
-var style: String:
-	set(value):
-		style = value
-		if visible and _setup_complete: clock.mark_redraw()
+var scratch_x: float = 0.0
+var scratch_y: float = 0.0
+var heading: float = 90.0
+var size_percent: float = 100.0
+var style: String = "all around"
 var _costume_indices := {}
 var _stamp_meta := {}
 var _size_cache_costume := -1
@@ -292,10 +252,46 @@ func _costume_index(label: String) -> int:
 				_costume_indices[key] = i
 	return _costume_indices.get(label, -1)
 
-var costume: int:
-	set(value):
-		costume = value
-		if _setup_complete and visible: clock.mark_redraw()
+var costume: int = 0
+
+func set_x(value: float) -> void:
+	if _setup_complete and self == stage: return
+	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
+		value = fenced_position(value, scratch_y)[0]
+	if pen_comp and pen_comp.pen_is_down:
+		var previous := Vector2(scratch_x, scratch_y)
+		scratch_x = value
+		pen_comp.move(self, previous)
+	else:
+		scratch_x = value
+		if visible and clock:
+			clock.mark_redraw()
+
+func set_y(value: float) -> void:
+	if _setup_complete and self == stage: return
+	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
+		value = fenced_position(scratch_x, value)[1]
+	if pen_comp and pen_comp.pen_is_down:
+		var previous := Vector2(scratch_x, scratch_y)
+		scratch_y = value
+		pen_comp.move(self, previous)
+	else:
+		scratch_y = value
+		if visible and clock:
+			clock.mark_redraw()
+
+func set_heading(value: float) -> void:
+	heading = value
+	if visible and _setup_complete: clock.mark_redraw()
+
+func set_style(value: String) -> void:
+	style = value
+	if visible and _setup_complete: clock.mark_redraw()
+
+func next_costume() -> void:
+	if outfits.is_empty(): return
+	costume = (costume + 1) % outfits.size()
+	if _setup_complete and visible: clock.mark_redraw()
 
 func setup(x: float, y: float, direction: float, percent: float, mode: String, shown: bool, images: Array, current: int) -> void:
 	_bind_components()
@@ -342,6 +338,7 @@ func turn_to(angle: float) -> void:
 		if angle == heading and angle > -180.0 and angle <= 180.0:
 			return
 		heading = fposmod(angle + 179.0, 360.0) - 179.0
+		if visible and _setup_complete: clock.mark_redraw()
 
 func switch_costume(value: Variant, known_index := -1) -> void:
 	if outfits.is_empty():
@@ -354,14 +351,17 @@ func switch_costume(value: Variant, known_index := -1) -> void:
 		if known_index >= 0 and known_index < outfits.size() and outfits[known_index][4] == label:
 			if costume != known_index:
 				costume = known_index
+				if _setup_complete and visible: clock.mark_redraw()
 			return
 		var named := _costume_index(label)
 		if named >= 0:
 			if costume != named:
 				costume = named
+				if _setup_complete and visible: clock.mark_redraw()
 			return
 		if value == "next costume" or value == "previous costume":
 			costume = posmod(costume + (1 if value == "next costume" else -1), outfits.size())
+			if _setup_complete and visible: clock.mark_redraw()
 			return
 		if (value is String and value.strip_edges().is_empty()) or is_nan(raw_number(value)):
 			return
@@ -369,6 +369,7 @@ func switch_costume(value: Variant, known_index := -1) -> void:
 	if not is_finite(index):
 		index = 0
 	costume = int(fposmod(index, float(outfits.size())))
+	if _setup_complete and visible: clock.mark_redraw()
 
 func set_xy(x: float, y: float) -> void:
 	if _setup_complete and self == stage: return
@@ -377,18 +378,64 @@ func set_xy(x: float, y: float) -> void:
 		x = position_values[0]; y = position_values[1]
 	if pen_comp and pen_comp.pen_is_down:
 		var previous := Vector2(scratch_x, scratch_y)
-		_moving_pair = true
 		scratch_x = x
 		scratch_y = y
-		_moving_pair = false
 		pen_comp.move(self, previous)
 	else:
-		_moving_pair = true
 		scratch_x = x
 		scratch_y = y
-		_moving_pair = false
 		if visible and clock:
 			clock.mark_redraw()
+
+func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Variant, known_index: int = -1, do_stamp: bool = false) -> void:
+	if _setup_complete and self == stage:
+		switch_costume(costume_val, known_index)
+		if do_stamp:
+			pen_stamp()
+		return
+	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
+		set_xy(x, y)
+		turn_to(angle)
+		set_sprite_size(percent)
+		switch_costume(costume_val, known_index)
+		if do_stamp:
+			pen_stamp()
+		return
+	if pen_comp and pen_comp.pen_is_down:
+		var previous := Vector2(scratch_x, scratch_y)
+		scratch_x = x
+		scratch_y = y
+		pen_comp.move(self, previous)
+	else:
+		scratch_x = x
+		scratch_y = y
+	if is_finite(angle):
+		if angle != heading or angle <= -180.0 or angle > 180.0:
+			heading = fposmod(angle + 179.0, 360.0) - 179.0
+	if clock.renderer_semantics and not outfits.is_empty():
+		if percent >= 0.0:
+			size_percent = percent
+		else:
+			set_sprite_size(percent)
+	else:
+		size_percent = percent
+	if not outfits.is_empty():
+		if costume_val is String:
+			if costume < 0 or costume >= outfits.size() or outfits[costume][4] != costume_val:
+				if known_index >= 0 and known_index < outfits.size() and outfits[known_index][4] == costume_val:
+					costume = known_index
+				else:
+					var named: int = _costume_index(costume_val)
+					if named >= 0:
+						costume = named
+					else:
+						switch_costume(costume_val, known_index)
+		else:
+			switch_costume(costume_val, known_index)
+	if visible and clock:
+		clock.mark_redraw()
+	if do_stamp:
+		pen_stamp()
 
 func fenced_position(x: float, y: float) -> Array:
 	if not texture or size_percent == 0: return [x, y]
@@ -414,6 +461,7 @@ func set_sprite_size(value: float) -> void:
 		if not clock.renderer_fencing and value >= 0.0:
 			if size_percent != value:
 				size_percent = value
+				if visible and _setup_complete: clock.mark_redraw()
 			return
 		if _size_cache_costume == costume and _size_cache_input == value and _size_cache_fencing == clock.renderer_fencing and size_percent == _size_cache_output:
 			return
@@ -426,6 +474,7 @@ func set_sprite_size(value: float) -> void:
 			tex = costume_texture(costume)
 		if tex == null:
 			size_percent = value
+			if visible and _setup_complete: clock.mark_redraw()
 			return
 		var width: float = tex.get_width() / float(outfit[3])
 		var height: float = tex.get_height() / float(outfit[3])
@@ -439,6 +488,7 @@ func set_sprite_size(value: float) -> void:
 		_size_cache_fencing = clock.renderer_fencing
 	if size_percent != value:
 		size_percent = value
+		if visible and _setup_complete: clock.mark_redraw()
 
 func set_sprite_visible(value: bool) -> void:
 	if self == stage: return
@@ -554,7 +604,9 @@ func costume_max_radius() -> float:
 	return float(meta[4]) * float(meta[3])
 
 func pen_stamp() -> void:
-	var pen = clock.get_pen()
+	var pen = clock.pen
+	if pen == null:
+		pen = clock.get_pen()
 	if pen.cpu_ink == null and not pen.trace_enabled and sprite != null and not outfits.is_empty():
 		var meta := _get_stamp_meta(costume)
 		if meta.is_empty():
@@ -595,16 +647,12 @@ func set_xy_fast(x: float, y: float) -> void:
 		return
 	if pen_comp and pen_comp.pen_is_down:
 		var previous := Vector2(scratch_x, scratch_y)
-		_moving_pair = true
 		scratch_x = x
 		scratch_y = y
-		_moving_pair = false
 		pen_comp.move(self, previous)
 	else:
-		_moving_pair = true
 		scratch_x = x
 		scratch_y = y
-		_moving_pair = false
 		if clock and visible:
 			clock.mark_redraw()
 
@@ -616,10 +664,8 @@ func pen_draw_segment(x0: float, y0: float, x1: float, y1: float) -> void:
 		set_xy(x1, y1)
 		pen_up()
 		return
-	_moving_pair = true
 	scratch_x = x1
 	scratch_y = y1
-	_moving_pair = false
 	if pen_comp:
 		pen_comp.pen_is_down = false
 	_ensure_pen().draw_segment(self, Vector2(x0, y0), Vector2(x1, y1))
@@ -641,10 +687,8 @@ func pen_draw_segments(segments: PackedVector2Array) -> void:
 			i += 2
 		return
 	var last := segments[n - 1]
-	_moving_pair = true
 	scratch_x = last.x
 	scratch_y = last.y
-	_moving_pair = false
 	_ensure_pen().draw_segments(self, segments)
 
 func set_sound_effect(effect: String, value: float, relative: bool) -> void:

@@ -16,6 +16,7 @@ import { stateTypes } from './analysis.ts';
 import { resolveReadability } from './readability.ts';
 import { actor, assetSource, bindings, symbols } from './backend.ts';
 import { analyzeObservability } from './lift-bones.ts';
+import { specializeProcedures } from './specialize.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -46,7 +47,9 @@ async function emit(source, options: Record<string, any> = {}) {
   const sourceMap = {format:"tw2gd/source-map-1",readability,actors:[]};
   const ir = { ...source.ir, errors: [...source.ir.errors] };
   const files = new Map();
-  const targets = ir.targets.slice().sort((a, b) => Number(b.stage) - Number(a.stage));
+  const sortedTargets = ir.targets.slice().sort((a, b) => Number(b.stage) - Number(a.stage));
+  const targets = (!options.probe && !operators.enabled && readability.collapseCasts)
+    ? specializeProcedures(sortedTargets) : sortedTargets;
   const externallyObserved = liftMode === 'bones' ? analyzeObservability(targets) : new Set<string>();
   const types = stateTypes(targets, Boolean(readability.numericArguments && !options.probe));
   const reserved = new Set([...((await fs.readFile(path.join(__dirname,'../runtime/actor.gd'),'utf8')).matchAll(/^(?:static )?(?:func|var|const) (\w+)/gm))].map(m=>m[1]));

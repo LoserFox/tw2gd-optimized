@@ -111,6 +111,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   const trigCacheDecls: string[] = [];
   const trigCacheByProc = new Map<string, Map<string, TrigCacheSpec>>();
   let nextTrigSlot = 0;
+  const trigSlotByKey = new Map<string, number>();
   let foldedInitialDir: number | null = null;
   let positionFnOverride: string | null = null;
   let skipVisualInVariant: 0 | 1 | 2 = 0;
@@ -137,6 +138,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   const numericArg = (variant,i) => signatures.get(variant)?.[i] || numericUse.get(variant)?.[i] || (profile.numericParameters && Boolean(types?.stableParam(t, variant, i)));
   const tempFloat = new Set<string>();
   const tempNonNaN = new Set<string>();
+  const tempString = new Set<string>();
   const FINITE_REPORTERS = new Set([
     'cast.toInteger', 'op.length', 'list.length', 'list.indexOf',
     'looks.costumeNumber', 'looks.backdropNumber', 'looks.size',
@@ -236,6 +238,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     if (!node || typeof node !== 'object') return false;
     const op = node.opcode;
     if (op === 'constant') return typeof node.inputs?.value === 'string';
+    if (op === 'temporary') return tempString.has(node.inputs?.name);
     return op === 'cast.toString' || op === 'op.join' || op === 'op.letterOf' ||
       op === 'looks.costumeName' || op === 'looks.backdropName' || op === 'sensing.answer' ||
       op === 'list.contents';
@@ -337,7 +340,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     return (global ? 'stage.' : '') + ident;
   }
   let exprEmit;
-  let reuseCache = new Map<string, {name:string, deps:Set<string>, arg:boolean}>();
+  let reuseCache = new Map<string, {name:string, deps:Set<string>, lists:Set<string>, arg:boolean}>();
   let reuseCounts = new Map<string, number>();
   let reuseActive = false;
   let loopTemps = new Map<string, string>();
@@ -354,20 +357,21 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     exprEmit(`var ${temp}: Variant = ${value}`);
     return temp;
   }
-  // Pure numeric expressions can be evaluated once and reused inside a run of
-  // plain variable assignments. Anything that may run other scripts, yield or
-  // touch a list invalidates the cache. Arguments are treated as mutable too.
+  // Pure expressions can be evaluated once and reused across non-mutating
+  // statements. Anything that writes a variable or list invalidates only the
+  // cache entries depending on that variable or list.
   const pureOps = new Set(['op.add','op.subtract','op.multiply','op.divide','op.mod','op.round',
     'op.mathop','op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.ln','op.log',
-    'op.e^','op.10^','op.sqrt','op.abs','op.floor','op.ceiling','cast.toNumber']);
+    'op.e^','op.10^','op.sqrt','op.abs','op.floor','op.ceiling','cast.toNumber',
+    'cast.toString','op.letterOf','op.join']);
   const costlyOps = new Set(['op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.ln',
     'op.log','op.e^','op.10^','op.sqrt','op.mathop']);
-  const midOps = new Set(['op.divide','op.mod']);
+  const midOps = new Set(['op.divide','op.mod','op.letterOf','cast.toString']);
   function pureInfo(node, deps = new Set<string>(), state = {arg:false, global:false, lists:new Set<string>()}) {
     if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
     const op = node.opcode;
     if (op === 'constant') {
-      if (typeof node.inputs?.value !== 'number') return null;
+      if (typeof node.inputs?.value !== 'number' && typeof node.inputs?.value !== 'string') return null;
       return {weight: 0};
     }
     if (op === 'var.get') {
@@ -383,7 +387,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       if (!v || v.isCloud ||
           !['list.get','list.length','list.indexOf','list.contains','list.contents'].includes(op)) return null;
       state.lists.add(String(v.id));
-      let weight = 1;
+      let weight = 2;
       for (const [key, value] of Object.entries(node.inputs || {})) {
         if (key === 'list') continue;
         const child = pureInfo(value, deps, state);
@@ -443,7 +447,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   }
   // Compute transitive side-effects per procedure on this target so loops
   // calling pure-visual/local procedures can hoist loop-invariant globals.
-  const LIST_MUTATORS = new Set(['list.add', 'list.delete', 'list.deleteAll', 'list.insert', 'list.replace']);
+  const LIST_MUTATORS = new Set(['list.add', 'list.delete', 'list.deleteAll', 'list.insert', 'list.instert', 'list.replace']);
   function scanEffects(blocks, effects, procCallsOut?: Set<string>) {
     function scanExpr(node) {
       if (!node || typeof node !== 'object') return;
@@ -675,10 +679,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         if (/^[A-Za-z0-9_.\u0080-\uffff]+$/.test(source)) return source;
         const temp = name('reuse_', node.opcode.startsWith('op.') ? node.opcode.slice(3) : 'value');
         const isFl = isFloatResult(node);
-        exprEmit(`var ${temp}${isFl ? ': float' : ''} = ${source}`);
+        const isStr = !isFl && isStaticString(node);
+        exprEmit(`var ${temp}${isFl ? ': float' : isStr ? ': String' : ''} = ${source}`);
         if (isStaticFloat(node, false)) tempFloat.add(temp);
         if (isNonNaNFloat(node, false)) tempNonNaN.add(temp);
-        reuseCache.set(info.key, {name:temp, deps:info.deps, arg:info.arg});
+        if (isStr) tempString.add(temp);
+        reuseCache.set(info.key, {name:temp, deps:info.deps, lists:info.lists, arg:info.arg});
         return temp;
       }
     }
@@ -911,6 +917,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           numericArg(owner.variant,a.target.inputs.index)
         )
           return expr(a.target);
+        if (readability.collapseCasts && isFloatResult(a.target) && isSimpleRead(a.target)) {
+          const v = expr(a.target);
+          return `(0.0 if is_nan(${v}) else ${v})`;
+        }
         return `number(${expr(a.target)})`;
       case 'cast.toString':
         return `text_of(${expr(a.target)})`;
@@ -1167,7 +1177,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           }
           if (directSeg.hasStamp || !directSeg.visualDeadAfter) {
             if (directSeg.direction !== null) {
-              emit(needsStep ? `heading = ${stepDirExpr}` : `turn_to(${expr(directSeg.direction)})`);
+              emit(needsStep ? `set_heading(${stepDirExpr})` : `turn_to(${expr(directSeg.direction)})`);
             }
             if (directSeg.size !== null) emit(`set_sprite_size(${expr(directSeg.size)})`);
             if (directSeg.costume !== null) {
@@ -1182,8 +1192,149 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           continue;
         }
       }
+      // Fuse contiguous setXY -> setDirection -> setSize -> switchCostume [-> stamp]
+      // into a single Actor.set_pose() call to eliminate 4-5 GDScript method dispatches.
+      if (!skipVisualInVariant && !probe && !activeSegBatch && index + 3 < blocks.length &&
+          b.opcode === 'motion.setXY' &&
+          blocks[index + 1].opcode === 'motion.setDirection' &&
+          blocks[index + 2].opcode === 'looks.setSize' &&
+          blocks[index + 3].opcode === 'looks.switchCostume') {
+        const bXY = b, bDir = blocks[index + 1], bSz = blocks[index + 2], bCos = blocks[index + 3];
+        const readsPoseState = (node: any, allowDir: boolean): boolean => {
+          if (!node || typeof node !== 'object') return false;
+          if (Array.isArray(node)) return node.some(c => readsPoseState(c, allowDir));
+          const op = node.opcode;
+          if (op === 'procedures.call' || op === 'motion.x' || op === 'motion.y' ||
+              op === 'looks.size' || op === 'looks.costumeNumber' || op === 'looks.costumeName' ||
+              (!allowDir && op === 'motion.direction')) return true;
+          return Object.values(node).some(c => readsPoseState(c, allowDir));
+        };
+        if (!readsPoseState(bXY.inputs, true) &&
+            !readsPoseState(bDir.inputs, foldedInitialDir !== null) &&
+            !readsPoseState(bSz.inputs, false) &&
+            !readsPoseState(bCos.inputs, false)) {
+          let stampExpr = 'false';
+          let consumed = 4;
+          const b4 = blocks[index + 4];
+          if (b4?.opcode === 'pen.stamp') {
+            stampExpr = 'true';
+            consumed = 5;
+          } else if (b4?.opcode === 'control.if' &&
+              !b4.inputs.whenFalse?.blocks?.length &&
+              b4.inputs.whenTrue?.blocks?.length === 1 &&
+              b4.inputs.whenTrue.blocks[0].opcode === 'pen.stamp' &&
+              !readsPoseState(b4.inputs.condition, false)) {
+            stampExpr = expr(b4.inputs.condition);
+            consumed = 5;
+          }
+          const reuseWasActive = reuseActive;
+          reuseActive = false;
+          const groups = new Map<string, any[]>();
+          const collectXY = (n: any): boolean => {
+            switch (n?.opcode) {
+              case 'constant': case 'var.get': case 'procedures.argument': return true;
+              case 'cast.toNumber': return collectXY(n.inputs.target);
+              case 'op.sin': case 'op.cos':
+              case 'op.add': case 'op.subtract': case 'op.multiply':
+                if (!Object.values(n.inputs).every(collectXY)) return false;
+                break;
+              default: return false;
+            }
+            const key = JSON.stringify(n);
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key)!.push(n);
+            return true;
+          };
+          if (operators.mode !== 'probe' && operators.functionMode !== 'probe' &&
+              collectXY(bXY.inputs.x) && collectXY(bXY.inputs.y)) {
+            coordinateTemps = new WeakMap();
+            for (const nodes of groups.values()) {
+              if (nodes.length < 2) continue;
+              const value = expr(nodes[0]);
+              if (!nodes.every(n => expr(n) === value)) continue;
+              if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) {
+                for (const n of nodes) coordinateTemps.set(n, value);
+                continue;
+              }
+              const local = name('move_', nodes[0].opcode.slice(3));
+              const isFl = isFloatResult(nodes[0]);
+              emit(`var ${local}${isFl ? ': float' : ''} = ${value}`);
+              if (isStaticFloat(nodes[0], false)) tempFloat.add(local);
+              if (isNonNaNFloat(nodes[0], false)) tempNonNaN.add(local);
+              for (const n of nodes) coordinateTemps.set(n, local);
+            }
+          }
+          const xStr = expr(bXY.inputs.x);
+          const yStr = expr(bXY.inputs.y);
+          coordinateTemps = undefined;
+          reuseActive = reuseWasActive;
+          const dirStr = expr(bDir.inputs.direction);
+          foldedInitialDir = null;
+          const szStr = expr(bSz.inputs.size);
+          const cosStr = expr(bCos.inputs.costume);
+          const hint = bCos.inputs.costume.opcode === 'constant' ? costumeIndices.get(bCos.inputs.costume.inputs.value) : undefined;
+          emit(`set_pose(${xStr}, ${yStr}, ${dirStr}, ${szStr}, ${cosStr}, ${hint === undefined ? -1 : hint}, ${stampExpr})`);
+          index += consumed - 1;
+          continue;
+        }
+      }
       switch (b.opcode) {
         case 'control.if': {
+          // Fuse consecutive mutually-exclusive `if x == k1` / `if x == k2` / ... into if/elif.
+          const extractEqConst = (blk: any): { varKey: string; varId: string | null; valKey: string } | null => {
+            if (!blk || blk.opcode !== 'control.if' || blk.inputs.whenFalse?.blocks?.length) return null;
+            const c = blk.inputs.condition;
+            if (!c || c.opcode !== 'op.equals') return null;
+            const checkPair = (lhs: any, rhs: any) => {
+              if (rhs?.opcode !== 'constant') return null;
+              const v = rhs.inputs?.value;
+              const numVal = typeof v === 'number' && Number.isFinite(v) ? v
+                : (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+              const valKey = numVal !== null ? 'n:' + numVal : (typeof v === 'string' ? 's:' + v.toLowerCase() : null);
+              if (!valKey) return null;
+              if (lhs?.opcode === 'procedures.argument') return { varKey: 'a:' + lhs.inputs.index, varId: null, valKey };
+              if (lhs?.opcode === 'var.get' && lhs.inputs?.variable) return { varKey: 'v:' + lhs.inputs.variable.id, varId: String(lhs.inputs.variable.id), valKey };
+              return null;
+            };
+            return checkPair(c.inputs.left, c.inputs.right) || checkPair(c.inputs.right, c.inputs.left);
+          };
+          const firstEq = !probe && index >= groupedUntil ? extractEqConst(b) : null;
+          if (firstEq) {
+            const seenVals = new Set<string>([firstEq.valKey]);
+            const chain = [b];
+            for (let j = index + 1; j < blocks.length; j++) {
+              const prevEff = loopEffects(chain[chain.length - 1].inputs.whenTrue.blocks);
+              if (firstEq.varId !== null && (prevEff.unsafe || prevEff.unknown || prevEff.written.has(firstEq.varId))) break;
+              const nextEq = extractEqConst(blocks[j]);
+              if (!nextEq || nextEq.varKey !== firstEq.varKey || seenVals.has(nextEq.valKey)) break;
+              seenVals.add(nextEq.valKey);
+              chain.push(blocks[j]);
+            }
+            if (chain.length > 1) {
+              const savedFoldDir = foldedInitialDir;
+              const savedKnown = new Set(knownFloatVars);
+              let commonKnown: Set<string> | null = null;
+              liftConts.push({ kind: 'seq', blocks, index: index + chain.length });
+              for (let ci = 0; ci < chain.length; ci++) {
+                const cb = chain[ci];
+                foldedInitialDir = savedFoldDir;
+                knownFloatVars.clear();
+                for (const k of savedKnown) knownFloatVars.add(k);
+                const condCode = readability.formatData ? statementExpr(expr(cb.inputs.condition)) : expr(cb.inputs.condition);
+                emit(`${ci === 0 ? 'if' : 'elif'} ${condCode}:`);
+                stack(cb.inputs.whenTrue.blocks, depth + 1, true);
+                if (commonKnown === null) commonKnown = new Set(knownFloatVars);
+                else for (const k of [...commonKnown]) if (!knownFloatVars.has(k)) commonKnown.delete(k);
+              }
+              knownFloatVars.clear();
+              for (const k of savedKnown) if (commonKnown?.has(k)) knownFloatVars.add(k);
+              liftConts.pop();
+              foldedInitialDir = null;
+              reuseCache.clear();
+              index += chain.length - 1;
+              continue;
+            }
+          }
           if (index >= groupedUntil && !probe) {
             const tests = [];
             for (let i = index; i < blocks.length; i++) {
@@ -1234,9 +1385,11 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             for (const hoist of hoists) {
               const temp = name('hoist_', hoist.node.opcode.startsWith('op.') ? hoist.node.opcode.slice(3) : 'value');
               const isFl = isFloatResult(hoist.node);
-              emit(`var ${temp}${isFl ? ': float' : ''} = ${expr(hoist.node)}`);
+              const isStr = !isFl && isStaticString(hoist.node);
+              emit(`var ${temp}${isFl ? ': float' : isStr ? ': String' : ''} = ${expr(hoist.node)}`);
               if (isStaticFloat(hoist.node, false)) tempFloat.add(temp);
               if (isNonNaNFloat(hoist.node, false)) tempNonNaN.add(temp);
+              if (isStr) tempString.add(temp);
               loopTemps.set(hoist.key, temp);
             }
             const n = a.times;
@@ -1333,10 +1486,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
                 emit(`            ${ptsVar}[${piVar} + 1] = Vector2(${nxV}, ${nyV})`);
                 emit(`            ${piVar} += 2`);
               }
-              emit(`            _moving_pair = true`);
               emit(`            scratch_x = ${nxV}`);
               emit(`            scratch_y = ${nyV}`);
-              emit(`            _moving_pair = false`);
               exprEmit = prevEmit;
               if (posStroke.trailingBlocks.length) {
                 stack(posStroke.trailingBlocks, depth + 3);
@@ -1380,9 +1531,11 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             for (const hoist of hoists) {
               const temp = name('hoist_', hoist.node.opcode.startsWith('op.') ? hoist.node.opcode.slice(3) : 'value');
               const isFl = isFloatResult(hoist.node);
-              emit(`var ${temp}${isFl ? ': float' : ''} = ${expr(hoist.node)}`);
+              const isStr = !isFl && isStaticString(hoist.node);
+              emit(`var ${temp}${isFl ? ': float' : isStr ? ': String' : ''} = ${expr(hoist.node)}`);
               if (isStaticFloat(hoist.node, false)) tempFloat.add(temp);
               if (isNonNaNFloat(hoist.node, false)) tempNonNaN.add(temp);
+              if (isStr) tempString.add(temp);
               loopTemps.set(hoist.key, temp);
             }
           if (b.opcode === 'control.repeat') {
@@ -1394,6 +1547,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           } else {
             if (!scheduled && (!b.yields || a.warpTimer))
               error(b.opcode, 'Unbounded warp loop needs a scheduler budget');
+            const prevReuse = reuseActive;
+            reuseActive = false;
             if (containsReporter(a.condition)) {
               emit('while true:');
               exprEmit = s => emit('    '+s);
@@ -1401,6 +1556,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               exprEmit(`if not (${condition}): break`);
               exprEmit=emit;
             } else emit(`while ${readability.formatData?statementExpr(expr(a.condition)):expr(a.condition)}:`);
+            reuseActive = prevReuse;
           }
           if (scheduled && owner.warp && !a.warpTimer) {
             emit('    _ctx.fuel -= 1');
@@ -1438,13 +1594,17 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             for (const hoist of hoists) {
               const temp = name('hoist_', hoist.node.opcode.startsWith('op.') ? hoist.node.opcode.slice(3) : 'value');
               const isFl = isFloatResult(hoist.node);
-              emit(`var ${temp}${isFl ? ': float' : ''} = ${expr(hoist.node)}`);
+              const isStr = !isFl && isStaticString(hoist.node);
+              emit(`var ${temp}${isFl ? ': float' : isStr ? ': String' : ''} = ${expr(hoist.node)}`);
               if (isStaticFloat(hoist.node, false)) tempFloat.add(temp);
               if (isNonNaNFloat(hoist.node, false)) tempNonNaN.add(temp);
+              if (isStr) tempString.add(temp);
               loopTemps.set(hoist.key, temp);
             }
           const loop = name('loop_', 'index');
           emit(`var ${loop} := 0`);
+          const prevReuseFor = reuseActive;
+          reuseActive = false;
           if (containsReporter(a.count)) {
             emit('while true:');
             exprEmit=s=>emit('    '+s);
@@ -1452,6 +1612,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             exprEmit(`if not (${loop} < ${limit}): break`);
             exprEmit=emit;
           } else emit(`while ${loop} < ${expr(a.count)}:`);
+          reuseActive = prevReuseFor;
           emit(`    ${loop} += 1`);
           emit(`    ${ref(a.variable)} = float(${loop})`);
           if (!b.yields) {
@@ -1472,7 +1633,9 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if (scheduled) emit('if _ctx.stopped: '+finish());
           knownFloatVars.clear();
           break;
-        case 'control.waitUntil':
+        case 'control.waitUntil': {
+          const prevReuseWait = reuseActive;
+          reuseActive = false;
           if (containsReporter(a.condition)) {
             emit('while true:');
             exprEmit=s=>emit('    '+s);
@@ -1481,10 +1644,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             exprEmit=emit;
           } else if(readability.collapseCasts && a.condition.opcode==='op.not')emit(`while ${expr(a.condition.inputs.operand)}:`);
           else emit(`while not (${expr(a.condition)}):`);
+          reuseActive = prevReuseWait;
           emit('    '+yieldCode);
           if (scheduled) emit('    if _ctx.stopped: '+finish());
           knownFloatVars.clear();
           break;
+        }
         case 'control.stopScript':
           // TurboWarp stop-this-script normally returns from a custom
           // command (not its calling script). At a hat it retires the thread.
@@ -1596,17 +1761,17 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           emit(`list_replace(${ref(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
           break;
         case 'motion.changeX':
-          emit(`scratch_x += ${expr(a.dx)}`);
+          emit(`set_x(scratch_x + ${expr(a.dx)})`);
           break;
         case 'motion.changeY':
-          emit(`scratch_y += ${expr(a.dy)}`);
+          emit(`set_y(scratch_y + ${expr(a.dy)})`);
           break;
         case 'motion.setXY':
         case 'motion.setX':
         case 'motion.setY':
           if (a.x && a.y) emitPosition(a.x, a.y, emit);
-          else if (a.x) emit(`scratch_x = ${expr(a.x)}`);
-          else emit(`scratch_y = ${expr(a.y)}`);
+          else if (a.x) emit(`set_x(${expr(a.x)})`);
+          else emit(`set_y(${expr(a.y)})`);
           break;
         case 'motion.step':
           emit(`move_steps(${expr(a.steps)})`);
@@ -1696,7 +1861,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           break;
         }
         case 'motion.setRotationStyle':
-          emit(`style = ${literal(a.style)}`);
+          emit(`set_style(${literal(a.style)})`);
           break;
         case 'timer.reset':
           emit('clock.timer_start = clock.frame');
@@ -1780,7 +1945,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           emit(`set_sprite_size(size_percent+${expr(a.size)})`);
           break;
         case 'looks.nextCostume':
-          emit('costume = (costume + 1) % outfits.size()');
+          emit('next_costume()');
           break;
         case 'looks.switchCostume': {
           const hint = a.costume.opcode === 'constant' ? costumeIndices.get(a.costume.inputs.value) : undefined;
@@ -1793,7 +1958,23 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         if (b.opcode === 'var.set' || b.opcode === 'var.change') {
           const id = String(b.inputs.variable.id);
           for (const [key, entry] of reuseCache)
-            if (entry.arg || entry.deps.has(id)) reuseCache.delete(key);
+            if (entry.deps.has(id)) reuseCache.delete(key);
+        } else if (LIST_MUTATORS.has(b.opcode)) {
+          const id = String(b.inputs.list.id);
+          for (const [key, entry] of reuseCache)
+            if (entry.lists.has(id)) reuseCache.delete(key);
+        } else if (b.opcode === 'procedures.call') {
+          const pe = procEffects.get(a.variant);
+          if (pe && !pe.unsafe && !pe.unknown) {
+            for (const [key, entry] of reuseCache) {
+              let dirty = false;
+              for (const dep of entry.deps) if (pe.written.has(dep)) { dirty = true; break; }
+              if (!dirty) for (const lid of entry.lists) if (pe.listsWritten.has(lid)) { dirty = true; break; }
+              if (dirty) reuseCache.delete(key);
+            }
+          } else reuseCache.clear();
+        } else if (b.opcode && (b.opcode.startsWith('motion.') || b.opcode.startsWith('looks.') || b.opcode.startsWith('pen.') || b.opcode === 'noop')) {
+          // Pure visual/motion/pen operations never mutate Scratch variables or lists.
         } else reuseCache.clear();
       }
       if (lines.length === emittedBefore) emit('pass');
@@ -1938,6 +2119,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   for (const s of [...t.scripts, ...procs.values()]) {
     tempFloat.clear();
     tempNonNaN.clear();
+    tempString.clear();
     knownFloatVars.clear();
     owner = s;
     exprEmit = null;
@@ -2189,14 +2371,19 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         if (rawCache.size) {
           const allocated = new Map<string, TrigCacheSpec>();
           for (const [k, spec] of rawCache) {
-            nextTrigSlot++;
-            const slot = nextTrigSlot;
+            const slotKey = `${k}\0${spec.nativeTrig ? 1 : 0}`;
+            let slot = trigSlotByKey.get(slotKey);
+            if (slot === undefined) {
+              nextTrigSlot++;
+              slot = nextTrigSlot;
+              trigSlotByKey.set(slotKey, slot);
+              trigCacheDecls.push(
+                `var _trig_ang_${slot}: float = NAN`,
+                `var _trig_cos_${slot}: float = 1.0`,
+                `var _trig_sin_${slot}: float = 0.0`,
+              );
+            }
             allocated.set(k, { ...spec, slot });
-            trigCacheDecls.push(
-              `var _trig_ang_${slot}: float = NAN`,
-              `var _trig_cos_${slot}: float = 1.0`,
-              `var _trig_sin_${slot}: float = 0.0`,
-            );
           }
           trigCacheByProc.set(s.variant, allocated);
           activeTrigCache = allocated;

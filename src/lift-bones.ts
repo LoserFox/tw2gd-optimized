@@ -255,28 +255,41 @@ function analyzePositioner(proc: any, freeProcs: Set<string>): PositionerInfo | 
 
   let stampCount = 0;
   hasOpcode(proc.body, op => { if (op === 'pen.stamp') stampCount++; return false; });
-  if (stampCount !== 1) return null;
+  if (stampCount > 1) return null;
 
   // Locate top-level guarded pen.stamp at or near the end.
+  // stampParamIndex:
+  //   >= 0: guarded by parameter comparison (conditionally stamps)
+  //   -1:   stampCount === 0 (never stamps)
+  //   -2:   stampCount === 1 without param guard (always/globally-guarded stamps)
   let stampIfIndex = -1;
-  let guard: { paramIndex: number; requiredValue: any } | null = null;
-  for (let i = 0; i < proc.body.length; i++) {
-    const b = proc.body[i];
-    if (b.opcode === 'control.if' && !b.inputs.whenFalse.blocks.length &&
-        b.inputs.whenTrue.blocks.length === 1 && b.inputs.whenTrue.blocks[0].opcode === 'pen.stamp') {
-      const g = extractStampGuard(b.inputs.condition);
-      if (g) {
-        stampIfIndex = i;
-        guard = g;
+  let stampParamIndex = -1;
+  let stampRequiredValue: any = null;
+  if (stampCount === 1) {
+    let guard: { paramIndex: number; requiredValue: any } | null = null;
+    for (let i = 0; i < proc.body.length; i++) {
+      const b = proc.body[i];
+      if (b.opcode === 'control.if' && !b.inputs.whenFalse.blocks.length &&
+          b.inputs.whenTrue.blocks.length === 1 && b.inputs.whenTrue.blocks[0].opcode === 'pen.stamp') {
+        const g = extractStampGuard(b.inputs.condition);
+        if (g) {
+          stampIfIndex = i;
+          guard = g;
+        }
       }
     }
+    if (guard) {
+      stampParamIndex = guard.paramIndex;
+      stampRequiredValue = guard.requiredValue;
+    } else {
+      stampParamIndex = -2;
+    }
   }
-  if (stampIfIndex < 0 || !guard) return null;
 
   return {
     variant: proc.variant,
-    stampParamIndex: guard.paramIndex,
-    stampRequiredValue: guard.requiredValue,
+    stampParamIndex,
+    stampRequiredValue,
     stampIfIndex,
     hasDirection: hasOpcode(proc.body, op => op === 'motion.setDirection'),
     hasSize: hasOpcode(proc.body, op => op === 'looks.setSize' || op === 'looks.changeSize'),
@@ -297,9 +310,11 @@ function analyzeMover(proc: any, freeProcs: Set<string>, positioners: Map<string
     }
     if (b.opcode === 'procedures.call' && i === proc.body.length - 1) {
       const pos = positioners.get(b.inputs.variant);
-      if (!pos) return null;
-      const stampArg = b.inputs.arguments[pos.stampParamIndex];
-      if (!isConstNotEqual(stampArg, pos.stampRequiredValue)) return null;
+      if (!pos || pos.stampParamIndex === -2) return null;
+      if (pos.stampParamIndex >= 0) {
+        const stampArg = b.inputs.arguments[pos.stampParamIndex];
+        if (!isConstNotEqual(stampArg, pos.stampRequiredValue)) return null;
+      }
       if (b.inputs.arguments.some(arg => exprReadsVisualState(arg) || hasOpcode(arg, op => op === 'procedures.call'))) return null;
       callIndex = i;
       posVariant = pos.variant;
@@ -566,9 +581,11 @@ export function canUsePositionerPos(
 ): PositionerInfo | null {
   if (!plan.enabled || !callBlock || callBlock.opcode !== 'procedures.call') return null;
   const info = plan.positioners.get(callBlock.inputs.variant);
-  if (!info) return null;
-  const stampArg = callBlock.inputs.arguments[info.stampParamIndex];
-  if (!isConstNotEqual(stampArg, info.stampRequiredValue)) return null;
+  if (!info || info.stampParamIndex === -2) return null;
+  if (info.stampParamIndex >= 0) {
+    const stampArg = callBlock.inputs.arguments[info.stampParamIndex];
+    if (!isConstNotEqual(stampArg, info.stampRequiredValue)) return null;
+  }
 
   const dead = visualStateDeadAfter(blocks, index + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations);
   if (!dead) return null;
@@ -955,9 +972,11 @@ export function matchPosStrokeRepeat(
   const b0 = loopBlocks[0];
   if (b0.opcode !== 'procedures.call') return null;
   const posInfo = plan.positioners.get(b0.inputs.variant);
-  if (!posInfo) return null;
-  const stampArg = b0.inputs.arguments[posInfo.stampParamIndex];
-  if (!isConstNotEqual(stampArg, posInfo.stampRequiredValue)) return null;
+  if (!posInfo || posInfo.stampParamIndex === -2) return null;
+  if (posInfo.stampParamIndex >= 0) {
+    const stampArg = b0.inputs.arguments[posInfo.stampParamIndex];
+    if (!isConstNotEqual(stampArg, posInfo.stampRequiredValue)) return null;
+  }
   if (b0.inputs.arguments.some(arg => exprReadsVisualState(arg) || hasOpcode(arg, op => op === 'procedures.call'))) return null;
 
   const b1 = loopBlocks[1];

@@ -58,7 +58,7 @@ test('maintainable aliases, numeric coercion at the call boundary and void comma
   const script=result.files.get('actors/actor_arrow/actor_arrow.gd');
   assert.match(script,/func advance_player\(distance: float\) -> void:/);
   assert.match(script,/advance_player\(sMath\.number\("hello"\)\)/);
-  assert.match(script,/scratch_x \+= distance/);
+  assert.match(script,/set_x\(scratch_x \+ distance\)/);
   await assert.rejects(emit(source,{names:{targets:{[target]:{procedures:{[p.variant]:'position'}}}}}),/reserved naming alias/);
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'tw2gd-alias-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));

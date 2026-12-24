@@ -99,10 +99,10 @@ test('nested closure footprints, isolated replay and counterexamples in Godot', 
   // case resets it to 7 and therefore exposes the unauthorized dependency.
   const file = temp + '/probe/actors/actor_arrow/actor_arrow.gd';
   const original = await fs.readFile(file, 'utf8');
-  assert.match(original, /scratch_x \+= arg_distance/);
+  assert.match(original, /set_x\(scratch_x \+ arg_distance\)/);
   await fs.writeFile(file, original.replace(
-    '    scratch_x += arg_distance',
-    '    scratch_x += arg_distance + (1.0 if v_unrelated == 7 else 0.0)',
+    '    set_x(scratch_x + arg_distance)',
+    '    set_x(scratch_x + arg_distance + (1.0 if v_unrelated == 7 else 0.0))',
   ));
   assert.deepEqual(replay(temp + '/probe', steps), recording.events);
   const mismatch = difference(expected, replayClosures(temp + '/probe'));
