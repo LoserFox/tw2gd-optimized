@@ -1214,8 +1214,14 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 				var cmd: Array = ops[idx]
 				var kind: int = cmd[0]
 				if kind == 1:
-					var tex: Texture2D = cmd[1]
 					var xf: Transform2D = cmd[2]
+					if cmd.size() > 9:
+						var r_bound: float = cmd[9]
+						if r_bound >= 0.0:
+							var org := xf.origin
+							if org.x + r_bound < own_x0 or org.x - r_bound > own_x1 or org.y + r_bound < own_y0 or org.y - r_bound > own_y1:
+								continue
+					var tex: Texture2D = cmd[1]
 					var off: Vector2 = cmd[3]
 					var centered: bool = cmd[4]
 					var flip_h: bool = cmd[5]
@@ -1286,7 +1292,7 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 						is_target = remaining_keys.has(k)
 					else:
 						is_target = remaining_keys.has(k)
-					var is_dot_op := p0.is_equal_approx(p1)
+					var is_dot_op := absf(p0.x - p1.x) < 1e-5 and absf(p0.y - p1.y) < 1e-5
 					var is_aligned_op := (not is_dot_op) and (p0.y == p1.y or p0.x == p1.x)
 					var margin: float = maxf(ANALYTIC_MARGIN, op_radius * 0.02 + 1.0) if is_dot_op else ANALYTIC_MARGIN
 					if is_target:
@@ -1444,9 +1450,21 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	if not own.has_area():
 		return results
 	var candidates:= []
+	var hw_st: float = actor.clock.stage_width * 0.5
+	var hh_st: float = actor.clock.stage_height * 0.5
+	var own_x0 := own.position.x
+	var own_y0 := own.position.y
+	var own_x1 := own.end.x
+	var own_y1 := own.end.y
 	for other in actor.clock.actors:
 		if other==actor or not other.visible or other.effects.ghost >= 100.0:
 			continue
+		if other != actor.stage and (other.sprite == null or not other.sprite._has_warp):
+			var other_r: float = other.costume_max_radius() * absf(other.size_percent) * 0.01 + 3.0
+			var ox: float = hw_st + other.scratch_x
+			var oy: float = hh_st - other.scratch_y
+			if ox + other_r < own_x0 or ox - other_r > own_x1 or oy + other_r < own_y0 or oy - other_r > own_y1:
+				continue
 		prepare_actor(other)
 		if snapped_bounds(other).intersects(own,true):
 			candidates.append(other)

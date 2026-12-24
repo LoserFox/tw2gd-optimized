@@ -22,6 +22,7 @@ var executable_actors: Array = []
 var _reversed_actors: Array = []
 var _reversed_dirty := true
 var _bcast_dirty := true
+var _bcast_dirty_keys: Dictionary = {}
 var _bcast_by_msg: Dictionary = {}
 var _poll_dirty := true
 var _poll_actors: Array = []
@@ -146,6 +147,7 @@ func _step(job: ScriptThread) -> bool:
 
 func _rebuild_bcast() -> void:
 	_bcast_by_msg.clear()
+	_bcast_dirty_keys.clear()
 	for i in range(executable_actors.size() - 1, -1, -1):
 		var actor = executable_actors[i]
 		var keys: Array = actor.get_broadcast_keys()
@@ -156,6 +158,18 @@ func _rebuild_bcast() -> void:
 			else:
 				arr.append(actor)
 	_bcast_dirty = false
+
+func _rebuild_bcast_key(message: String) -> void:
+	var arr: Array = []
+	for i in range(executable_actors.size() - 1, -1, -1):
+		var actor = executable_actors[i]
+		if actor.get_broadcast_keys().has(message):
+			arr.append(actor)
+	if arr.is_empty():
+		_bcast_by_msg.erase(message)
+	else:
+		_bcast_by_msg[message] = arr
+	_bcast_dirty_keys.erase(message)
 
 func _rebuild_poll() -> void:
 	_poll_actors.clear()
@@ -302,6 +316,8 @@ func _dispatch_broadcast(jobs: Array, message: String) -> void:
 	# enqueuing preserves front/back layer order, clone and restart behavior.
 	if _bcast_dirty:
 		_rebuild_bcast()
+	elif _bcast_dirty_keys.has(message):
+		_rebuild_bcast_key(message)
 	var targets = _bcast_by_msg.get(message)
 	if targets == null:
 		return
@@ -369,8 +385,12 @@ func remove_clone(actor: Node, job) -> void:
 func _sync_layers(changed_actor = null) -> void:
 	_layers_dirty = true
 	_reversed_dirty = true
-	if changed_actor == null or not changed_actor.get_broadcast_keys().is_empty():
+	if changed_actor == null:
 		_bcast_dirty = true
+	elif not _bcast_dirty:
+		var keys: Array = changed_actor.get_broadcast_keys()
+		for k in keys:
+			_bcast_dirty_keys[k] = true
 	if changed_actor == null or changed_actor.has_poll_hats():
 		_poll_dirty = true
 

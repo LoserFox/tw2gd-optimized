@@ -388,11 +388,11 @@ func stamp(actor: Node2D) -> void:
 		else:
 			analytic_flushed.append(cmd)
 
-func stamp_direct(tex: Texture2D, xf: Transform2D, off: Vector2, is_centered: bool, is_flip_h: bool, is_flip_v: bool, ghost_alpha: float, shader_params: Array) -> void:
+func stamp_direct(tex: Texture2D, xf: Transform2D, off: Vector2, is_centered: bool, is_flip_h: bool, is_flip_v: bool, ghost_alpha: float, shader_params: Array, aabb_r: float = -1.0) -> void:
 	has_ink = true
 	_invalidate_gpu_cache()
 	if not headless or (analytic_enabled and analytic_valid):
-		var cmd := [1, tex, xf, off, is_centered, is_flip_h, is_flip_v, ghost_alpha, shader_params]
+		var cmd := [1, tex, xf, off, is_centered, is_flip_h, is_flip_v, ghost_alpha, shader_params, aabb_r]
 		if not headless:
 			pending.append(cmd)
 		elif analytic_flushed.size() >= ANALYTIC_MAX_OPS:

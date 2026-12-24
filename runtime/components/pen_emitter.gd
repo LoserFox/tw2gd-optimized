@@ -11,6 +11,7 @@ var pen_params := {"color": 66.66, "saturation": 100.0, "brightness": 100.0, "tr
 var pen_shade := 50.0
 var pen_ink := Color.BLUE
 var _hex_palette := {}
+var _last_hex_color := ""
 
 # Keep color arithmetic in scalar doubles until quantization. Godot Color's
 # float32 channels otherwise accumulate hue drift across legacy changes.
@@ -134,6 +135,7 @@ func set_diameter(value: float, relative := false) -> void:
 func set_param(param: String, value: float, relative := false) -> void:
 	if not pen_params.has(param):
 		return
+	_last_hex_color = ""
 	var amount: float = value + (float(pen_params[param]) if relative else 0.0)
 	pen_params[param] = fposmod(amount, 101.0) if param == "color" else clampf(amount, 0.0, 100.0)
 	update_pen_color()
@@ -141,6 +143,8 @@ func set_param(param: String, value: float, relative := false) -> void:
 func set_color(value: Variant) -> void:
 	var rgb: Array
 	if value is String and value.begins_with("#"):
+		if value == _last_hex_color:
+			return
 		if _hex_palette.has(value):
 			var cached: Array = _hex_palette[value]
 			pen_params.color = cached[0]
@@ -149,11 +153,13 @@ func set_color(value: Variant) -> void:
 			pen_params.transparency = 0.0
 			pen_shade = cached[3]
 			pen_ink = cached[4]
+			_last_hex_color = value
 			return
 		var color := Color.from_string(value, Color.BLACK)
 		rgb = [roundi(color.r * 255.0), roundi(color.g * 255.0), roundi(color.b * 255.0)]
 		pen_params.transparency = 0.0
 	else:
+		_last_hex_color = ""
 		var bits := int(sMath.number(value)) & 0xffffffff
 		var alpha := (bits >> 24) & 255
 		rgb = [(bits >> 16) & 255, (bits >> 8) & 255, bits & 255]
@@ -162,10 +168,13 @@ func set_color(value: Variant) -> void:
 	pen_shade = float(pen_params.brightness) / 2.0
 	update_pen_color()
 	# Cache the exact HSV round trip, including quantization and legacy shade.
-	if value is String and value.begins_with("#") and _hex_palette.size() < 32:
-		_hex_palette[value] = [pen_params.color, pen_params.saturation, pen_params.brightness, pen_shade, pen_ink]
+	if value is String and value.begins_with("#"):
+		_last_hex_color = value
+		if _hex_palette.size() < 32:
+			_hex_palette[value] = [pen_params.color, pen_params.saturation, pen_params.brightness, pen_shade, pen_ink]
 
 func set_legacy(value: float, hue: bool, relative: bool) -> void:
+	_last_hex_color = ""
 	if hue:
 		set_param("color", value / 2.0, relative)
 		if not relative:
@@ -194,3 +203,4 @@ func copy_from(other) -> void:
 	pen_diameter = other.pen_diameter
 	pen_shade = other.pen_shade
 	pen_is_down = other.pen_is_down
+	_last_hex_color = other._last_hex_color

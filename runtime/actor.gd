@@ -226,42 +226,48 @@ var _setup_complete := false
 var scratch_name := ""
 var scratch_x: float:
 	set(value):
-		if _setup_complete and not _moving_pair and self == stage: return
-		if _setup_complete and not _moving_pair and clock.renderer_semantics and clock.renderer_fencing:
+		if _moving_pair:
+			scratch_x = value
+			return
+		if _setup_complete and self == stage: return
+		if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
 			value = fenced_position(value, scratch_y)[0]
-		if pen_comp and pen_comp.pen_is_down and not _moving_pair:
+		if pen_comp and pen_comp.pen_is_down:
 			var previous := Vector2(scratch_x, scratch_y)
 			scratch_x = value
 			pen_comp.move(self, previous)
 		else:
 			scratch_x = value
-			if clock and visible:
+			if visible and clock:
 				clock.mark_redraw()
 var scratch_y: float:
 	set(value):
-		if _setup_complete and not _moving_pair and self == stage: return
-		if _setup_complete and not _moving_pair and clock.renderer_semantics and clock.renderer_fencing:
+		if _moving_pair:
+			scratch_y = value
+			return
+		if _setup_complete and self == stage: return
+		if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
 			value = fenced_position(scratch_x, value)[1]
-		if pen_comp and pen_comp.pen_is_down and not _moving_pair:
+		if pen_comp and pen_comp.pen_is_down:
 			var previous := Vector2(scratch_x, scratch_y)
 			scratch_y = value
 			pen_comp.move(self, previous)
 		else:
 			scratch_y = value
-			if clock and visible:
+			if visible and clock:
 				clock.mark_redraw()
 var heading: float:
 	set(value):
 		heading = value
-		if _setup_complete and visible: clock.mark_redraw()
+		if visible and _setup_complete: clock.mark_redraw()
 var size_percent: float:
 	set(value):
 		size_percent = value
-		if _setup_complete and visible: clock.mark_redraw()
+		if visible and _setup_complete: clock.mark_redraw()
 var style: String:
 	set(value):
 		style = value
-		if _setup_complete and visible: clock.mark_redraw()
+		if visible and _setup_complete: clock.mark_redraw()
 var _costume_indices := {}
 var _stamp_meta := {}
 var _size_cache_costume := -1
@@ -379,6 +385,8 @@ func set_xy(x: float, y: float) -> void:
 		scratch_x = x
 		scratch_y = y
 		_moving_pair = false
+		if visible and clock:
+			clock.mark_redraw()
 
 func fenced_position(x: float, y: float) -> Array:
 	if not texture or size_percent == 0: return [x, y]
@@ -401,6 +409,10 @@ func fenced_position(x: float, y: float) -> Array:
 func set_sprite_size(value: float) -> void:
 	if self == stage: return
 	if clock.renderer_semantics and not outfits.is_empty():
+		if not clock.renderer_fencing and value >= 0.0:
+			if size_percent != value:
+				size_percent = value
+			return
 		if _size_cache_costume == costume and _size_cache_input == value and _size_cache_fencing == clock.renderer_fencing and size_percent == _size_cache_output:
 			return
 		var raw_input := value
@@ -458,6 +470,18 @@ func clear_speech(usage: int) -> void:
 		speech_comp.clear_speech(usage)
 
 func set_effect(effect: String, value: float, relative := false) -> void:
+	if sprite != null and not relative:
+		if effect == "brightness":
+			var clamped := clampf(value, -100.0, 100.0)
+			if sprite._bri_eff == clamped:
+				return
+		elif effect == "ghost":
+			var clamped := clampf(value, 0.0, 100.0)
+			if sprite.effects["ghost"] == clamped:
+				return
+		elif effect == "color":
+			if sprite._hue_eff == value:
+				return
 	_ensure_sprite().set_effect(self, effect, value, relative)
 
 func clear_effects() -> void:
@@ -475,18 +499,27 @@ func pen_down() -> void:
 
 func pen_up() -> void:
 	if pen_comp:
-		pen_comp.up()
+		pen_comp.pen_is_down = false
 
 func pen_clear() -> void:
 	_ensure_pen().clear(self)
 
 func pen_size(value: float, relative := false) -> void:
+	if pen_comp != null:
+		if not relative:
+			var d := clampf(value, 1.0, 1200.0)
+			pen_comp.pen_diameter = d
+			return
+		pen_comp.set_diameter(value, true)
+		return
 	_ensure_pen().set_diameter(value, relative)
 
 func pen_param(param: String, value: float, relative := false) -> void:
 	_ensure_pen().set_param(param, value, relative)
 
 func pen_color(value: Variant) -> void:
+	if pen_comp != null and value is String and value == pen_comp._last_hex_color:
+		return
 	_ensure_pen().set_color(value)
 
 func pen_legacy(value: float, hue: bool, relative: bool) -> void:
@@ -502,9 +535,18 @@ func _get_stamp_meta(idx: int) -> Array:
 	var tex_size := tex.get_size()
 	var base_off := tex_size * 0.5 - Vector2(outfit[1], outfit[2])
 	var inv_res := 1.0 / float(outfit[3])
-	var entry := [tex, tex_size, base_off, inv_res]
+	var max_r := Vector2(absf(base_off.x) + tex_size.x * 0.5, absf(base_off.y) + tex_size.y * 0.5).length()
+	var entry := [tex, tex_size, base_off, inv_res, max_r]
 	_stamp_meta[idx] = entry
 	return entry
+
+func costume_max_radius() -> float:
+	if outfits.is_empty():
+		return 0.0
+	var meta := _get_stamp_meta(costume)
+	if meta.is_empty():
+		return 0.0
+	return float(meta[4]) * float(meta[3])
 
 func pen_stamp() -> void:
 	var pen = clock.get_pen()
@@ -535,7 +577,8 @@ func pen_stamp() -> void:
 			shader_params = [sprite._hue_eff, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, sprite._bri_eff, eff.ghost, meta[1] * float(meta[3])]
 		else:
 			shader_params = _EMPTY_PARAMS
-		pen.stamp_direct(meta[0], xf, off, sprite.centered, flip_h_val, sprite.flip_v, ghost_alpha, shader_params)
+		var aabb_r: float = float(meta[4]) * absf(sc) + 2.0
+		pen.stamp_direct(meta[0], xf, off, sprite.centered, flip_h_val, sprite.flip_v, ghost_alpha, shader_params, aabb_r)
 		clock.mark_redraw(true)
 		return
 	_ensure_pen().stamp(self)
