@@ -134,6 +134,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   const numericUse = readability.numericArguments && !probe ? numericArgumentUse(t) : new Map();
   const numericArg = (variant,i) => signatures.get(variant)?.[i] || numericUse.get(variant)?.[i] || (profile.numericParameters && Boolean(types?.stableParam(t, variant, i)));
   const tempFloat = new Set<string>();
+  const tempNonNaN = new Set<string>();
   const FINITE_REPORTERS = new Set([
     'cast.toInteger', 'op.length', 'list.length', 'list.indexOf',
     'looks.costumeNumber', 'looks.backdropNumber', 'looks.size',
@@ -260,7 +261,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     if (op === 'op.divide' || op === 'op.mod') {
       return isStaticFloat(a.left, true) && nonZeroConst(a.right);
     }
-    if (op === 'op.sin' || op === 'op.cos' || op === 'op.atan' ||
+    if (op === 'op.atan') {
+      return isNonNaNFloat(a.value, true);
+    }
+    if (op === 'op.sin' || op === 'op.cos' ||
         op === 'op.abs' || op === 'op.floor' || op === 'op.ceiling' || op === 'op.round') {
       return isStaticFloat(a.value, true);
     }
@@ -269,6 +273,49 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     }
     if (FINITE_REPORTERS.has(op)) return true;
     return raw.type !== undefined && raw.type !== 0 && (raw.type & ~InputType.NUMBER) === 0;
+  };
+  const posConst = (x): boolean => {
+    if (!x || typeof x !== 'object') return false;
+    const raw = x.opcode === 'cast.toNumber' ? x.inputs?.target : x;
+    if (!raw || raw.opcode !== 'constant') return false;
+    const v = raw.inputs?.value;
+    if (typeof v === 'number') return Number.isFinite(v) && v >= 1e-100 && v < 1e100;
+    const parsed = finiteStringConst(v);
+    return parsed !== null && parsed >= 1e-100 && parsed < 1e100;
+  };
+  const isNonNaNFloat = (x, allowCast = true): boolean => {
+    if (!x || typeof x !== 'object') return false;
+    if (isStaticFloat(x, allowCast)) return true;
+    const op = x.opcode, a = x.inputs;
+    if (op === 'cast.toNumber') return true;
+    if (op === 'temporary') return tempNonNaN.has(a.name);
+    if (op === 'op.add' || op === 'op.subtract') {
+      return (isStaticFloat(a.left, true) && isNonNaNFloat(a.right, true)) ||
+        (isNonNaNFloat(a.left, true) && isStaticFloat(a.right, true));
+    }
+    if (op === 'op.multiply') {
+      return (nonZeroConst(a.left) && isNonNaNFloat(a.right, true)) ||
+        (isNonNaNFloat(a.left, true) && nonZeroConst(a.right));
+    }
+    if (op === 'op.divide') {
+      return isNonNaNFloat(a.left, true) && nonZeroConst(a.right);
+    }
+    if (op === 'op.abs' || op === 'op.floor' || op === 'op.ceiling' || op === 'op.round') {
+      return isNonNaNFloat(a.value, true);
+    }
+    return false;
+  };
+  const isCheapNonNaN = (x): boolean => {
+    if (!x || typeof x !== 'object') return false;
+    if (isNonNaNFloat(x, false)) return true;
+    if (x.opcode === 'cast.toNumber') {
+      const target = x.inputs?.target;
+      if (!target || typeof target !== 'object') return false;
+      if (isNonNaNFloat(target, false)) return true;
+      if (target.opcode === 'constant' && (typeof target.inputs?.value === 'number' || finiteStringConst(target.inputs?.value) !== null)) return true;
+      if (target.opcode === 'list.get' && isStaticFloat(target.inputs?.index, true)) return true;
+    }
+    return false;
   };
   const isFloatResult = (x): boolean => {
     if (!x || typeof x !== 'object') return false;
@@ -525,6 +572,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         const isFl = isFloatResult(nodes[0]);
         emit(`var ${local}${isFl ? ': float' : ''} = ${value}`);
         if (isStaticFloat(nodes[0], false)) tempFloat.add(local);
+        if (isNonNaNFloat(nodes[0], false)) tempNonNaN.add(local);
         for (const n of nodes) coordinateTemps.set(n, local);
       }
     }
@@ -553,6 +601,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         const isFl = isFloatResult(node);
         exprEmit(`var ${temp}${isFl ? ': float' : ''} = ${source}`);
         if (isStaticFloat(node, false)) tempFloat.add(temp);
+        if (isNonNaNFloat(node, false)) tempNonNaN.add(temp);
         reuseCache.set(info.key, {name:temp, deps:info.deps, arg:info.arg});
         return temp;
       }
@@ -704,7 +753,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         const cast=x=>x.opcode==='cast.toNumber';
         const safe=x=>cast(x)||(x.type && (x.type&~InputType.NUMBER)===0);
         const operand=x=>expr(cast(x)?x.inputs.target:x);
-        if(readability.collapseCasts && isStaticFloat(a.left) && isStaticFloat(a.right)) {
+        if(readability.collapseCasts && isCheapNonNaN(a.left) && isCheapNonNaN(a.right)) {
           return `(${expr(a.left)} ${infix[op]} ${expr(a.right)})`;
         }
         if((cast(a.left)||cast(a.right)) && safe(a.left) && safe(a.right)) {
@@ -715,7 +764,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     }
     const cmp = { 'op.less': '<', 'op.greater': '>', 'op.equals': '==' };
     if (Object.hasOwn(cmp, op)) {
-      if(readability.collapseCasts&&isStaticFloat(a.left,false)&&isStaticFloat(a.right,false))return `(${expr(a.left)} ${cmp[op]} ${expr(a.right)})`;
+      if(readability.collapseCasts&&isNonNaNFloat(a.left,false)&&isNonNaNFloat(a.right,false))return `(${expr(a.left)} ${cmp[op]} ${expr(a.right)})`;
       if (op === 'op.equals' && readability.collapseCasts && operators.mode !== 'probe' && !containsReporter(node)) {
         // Exact inline fast path for caseless non-numeric string literals ("", " ", "@", "左", "疯狂模式", ...).
         const tryConstStr = (other, cNode) => {
@@ -776,7 +825,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if(target.opcode==='constant' && typeof target.inputs.value==='number' && !Number.isNaN(target.inputs.value))return expr(target);
           if(target.opcode==='constant' && finiteStringConst(target.inputs.value) !== null) return literal(finiteStringConst(target.inputs.value));
           if(target.opcode==='cast.toNumber')return expr(target);
-          if(isStaticFloat(target, false)) return expr(target);
+          if(isNonNaNFloat(target, false)) return expr(target);
+          if(target.opcode==='list.get' && isStaticFloat(target.inputs?.index, true)) return `list_get_num(${ref(target.inputs.list)}, ${expr(target.inputs.index)})`;
           if(target.opcode==='var.get' && types?.stable(t,target.inputs.variable))return expr(target);
           if(target.type && (target.type&~InputType.NUMBER)===0 && ['cast.toInteger','op.length','list.length','list.indexOf','op.abs','op.floor','op.ceiling','op.round','op.add','op.subtract','op.multiply','op.divide','op.mod','op.random','op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.sqrt','op.ln','op.log','op.e^','op.10^','motion.x','motion.y','motion.direction','looks.size','looks.costumeNumber','looks.backdropNumber','timer.get'].includes(target.opcode))return expr(target);
         }
@@ -851,6 +901,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       case 'op.random':
         return `scratch_random(${expr(a.low)}, ${expr(a.high)}, ${a.useInts}, ${a.useFloats})`;
       case 'op.mod':
+        if (readability.collapseCasts && isStaticFloat(a.left, true) && posConst(a.right))
+          return `fposmod(${expr(a.left)}, ${expr(a.right)})`;
         return `scratch_mod(${expr(a.left)}, ${expr(a.right)})`;
       case 'op.not':
         return `(not (${expr(a.operand)}))`;
@@ -1109,6 +1161,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               const isFl = isFloatResult(hoist.node);
               emit(`var ${temp}${isFl ? ': float' : ''} = ${expr(hoist.node)}`);
               if (isStaticFloat(hoist.node, false)) tempFloat.add(temp);
+              if (isNonNaNFloat(hoist.node, false)) tempNonNaN.add(temp);
               loopTemps.set(hoist.key, temp);
             }
           if (b.opcode === 'control.repeat') {
@@ -1161,6 +1214,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               const isFl = isFloatResult(hoist.node);
               emit(`var ${temp}${isFl ? ': float' : ''} = ${expr(hoist.node)}`);
               if (isStaticFloat(hoist.node, false)) tempFloat.add(temp);
+              if (isNonNaNFloat(hoist.node, false)) tempNonNaN.add(temp);
               loopTemps.set(hoist.key, temp);
             }
           const loop = name('loop_', 'index');
@@ -1568,6 +1622,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   const syncHatFns = new Set<string>();
   for (const s of [...t.scripts, ...procs.values()]) {
     tempFloat.clear();
+    tempNonNaN.clear();
     knownFloatVars.clear();
     owner = s;
     exprEmit = null;

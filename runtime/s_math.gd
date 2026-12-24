@@ -146,10 +146,18 @@ static func limit_precision(value: float) -> float:
 	return rounded if absf(value-rounded)<1e-9 else value
 
 static func sin_deg(value: float) -> float:
-	return round_value(sin(PI * value / 180.0) * 1.0e10) / 1.0e10
+	var v := sin(PI * value / 180.0) * 1.0e10
+	if v >= -0.5 and v < 0.0:
+		return -0.0
+	var base := floorf(v)
+	return (base + 1.0 if v - base >= 0.5 else base) / 1.0e10
 
 static func cos_deg(value: float) -> float:
-	return round_value(cos(PI * value / 180.0) * 1.0e10) / 1.0e10
+	var v := cos(PI * value / 180.0) * 1.0e10
+	if v >= -0.5 and v < 0.0:
+		return -0.0
+	var base := floorf(v)
+	return (base + 1.0 if v - base >= 0.5 else base) / 1.0e10
 
 static func add(a: Variant, b: Variant) -> float:
 	if a is float and b is float and not is_nan(a) and not is_nan(b):

@@ -668,6 +668,14 @@ func list_get(items: Array, index: Variant) -> Variant:
 	var i := list_index(items, index)
 	return items[i] if i >= 0 else ""
 
+func list_get_num(items: Array, index: float) -> float:
+	if index >= 1.0 and index < float(items.size()) + 1.0:
+		var v: Variant = items[floori(index) - 1]
+		if v is float:
+			return 0.0 if is_nan(v) else v
+		return sMath.number(v)
+	return 0.0
+
 func list_delete(items: Array, index: Variant) -> void:
 	if index is String and index == "all":
 		items.clear()

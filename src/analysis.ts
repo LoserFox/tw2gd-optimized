@@ -161,7 +161,8 @@ function stateTypes(targets) {
       nameSensitiveParams.add(paramKey(t, ownerVariant, node.inputs.index));
       return;
     }
-    for (const child of Object.values(node)) markTaintedExpr(child, t, ownerVariant);
+    // Arithmetic, string-building, and casts erase the string-vs-number distinction
+    // of canonical integer strings ("1" vs 1.0); only direct variable/param flow preserves it.
   }
 
   function recordNumericRead(node, t) {
@@ -306,7 +307,10 @@ function stateTypes(targets) {
     if (op === 'op.divide' || op === 'op.mod') {
       return isFiniteExpr(a.left, t, ownerVariant) && isNonZeroFiniteConstNode(a.right);
     }
-    if (op === 'op.sin' || op === 'op.cos' || op === 'op.atan' ||
+    if (op === 'op.atan') {
+      return a.value?.opcode === 'cast.toNumber' || isFiniteExpr(a.value, t, ownerVariant);
+    }
+    if (op === 'op.sin' || op === 'op.cos' ||
         op === 'op.abs' || op === 'op.floor' || op === 'op.ceiling' || op === 'op.round') {
       return isFiniteExpr(a.value, t, ownerVariant);
     }
