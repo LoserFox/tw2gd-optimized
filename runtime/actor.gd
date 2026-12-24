@@ -527,12 +527,32 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 			var clamped := clampf(value, -100.0, 100.0)
 			if sprite._bri_eff == clamped:
 				return
+			if not visible:
+				sprite.effects["brightness"] = clamped
+				sprite._bri_eff = clamped
+				sprite._effects_zero = false
+				sprite._has_non_ghost = sprite._has_warp or sprite._hue_eff != 0.0 or clamped != 0.0
+				sprite._material_dirty = true
+				return
+		elif effect == "color":
+			if sprite._hue_eff == value:
+				return
+			if not visible:
+				sprite.effects["color"] = value
+				sprite._hue_eff = value
+				sprite._effects_zero = false
+				sprite._has_non_ghost = sprite._has_warp or value != 0.0 or sprite._bri_eff != 0.0
+				sprite._material_dirty = true
+				return
 		elif effect == "ghost":
 			var clamped := clampf(value, 0.0, 100.0)
 			if sprite.effects["ghost"] == clamped:
 				return
-		elif effect == "color":
-			if sprite._hue_eff == value:
+			if not visible:
+				sprite.effects["ghost"] = clamped
+				sprite._ghost_alpha = 1.0 - clamped / 100.0
+				sprite._effects_zero = false
+				sprite._material_dirty = true
 				return
 		elif effect == "whirl" or effect == "fisheye":
 			if sprite.effects[effect] == value:
@@ -540,8 +560,23 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 	_ensure_sprite().set_effect(self, effect, value, relative)
 
 func clear_effects() -> void:
-	if sprite:
-		sprite.clear_effects(self)
+	if sprite == null or sprite._effects_zero:
+		return
+	if not visible and not sprite._has_warp:
+		if sprite._bri_eff != 0.0:
+			sprite.effects["brightness"] = 0.0
+			sprite._bri_eff = 0.0
+		if sprite._hue_eff != 0.0:
+			sprite.effects["color"] = 0.0
+			sprite._hue_eff = 0.0
+		if sprite._ghost_alpha != 1.0:
+			sprite.effects["ghost"] = 0.0
+			sprite._ghost_alpha = 1.0
+		sprite._effects_zero = true
+		sprite._has_non_ghost = false
+		sprite._material_dirty = true
+		return
+	sprite.clear_effects(self)
 
 func pen_move(previous: Vector2) -> void:
 	if pen_comp:
@@ -573,8 +608,16 @@ func pen_param(param: String, value: float, relative := false) -> void:
 	_ensure_pen().set_param(param, value, relative)
 
 func pen_color(value: Variant) -> void:
-	if pen_comp != null and value is String and value == pen_comp._last_hex_color:
-		return
+	if pen_comp != null:
+		if value is String:
+			if value == pen_comp._last_hex_color:
+				return
+		elif value is float:
+			if is_finite(value) and (int(value) & 0xffffffff) == pen_comp._last_num_color:
+				return
+		elif value is int:
+			if (value & 0xffffffff) == pen_comp._last_num_color:
+				return
 	_ensure_pen().set_color(value)
 
 func pen_legacy(value: float, hue: bool, relative: bool) -> void:

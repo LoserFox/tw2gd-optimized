@@ -122,11 +122,13 @@ func set_effect(actor, effect: String, value: float, relative := false) -> void:
 	_effects_zero = false
 	if effect == "ghost":
 		_ghost_alpha = 1.0 - next_val / 100.0
+	elif effect == "color":
+		_hue_eff = next_val
+		_has_non_ghost = _has_warp or _hue_eff != 0.0 or _bri_eff != 0.0
+	elif effect == "brightness":
+		_bri_eff = next_val
+		_has_non_ghost = _has_warp or _hue_eff != 0.0 or _bri_eff != 0.0
 	else:
-		if effect == "color":
-			_hue_eff = next_val
-		elif effect == "brightness":
-			_bri_eff = next_val
 		_has_warp = (
 			effects.fisheye != 0.0
 			or effects.whirl != 0.0
@@ -177,14 +179,23 @@ func _sync_material(actor, effect: String, refresh: bool) -> void:
 func clear_effects(actor) -> void:
 	if _effects_zero:
 		return
-	for effect in effects:
-		effects[effect] = 0.0
+	if _bri_eff != 0.0:
+		effects["brightness"] = 0.0
+		_bri_eff = 0.0
+	if _hue_eff != 0.0:
+		effects["color"] = 0.0
+		_hue_eff = 0.0
+	if _ghost_alpha != 1.0:
+		effects["ghost"] = 0.0
+		_ghost_alpha = 1.0
+	if _has_warp:
+		effects["fisheye"] = 0.0
+		effects["whirl"] = 0.0
+		effects["pixelate"] = 0.0
+		effects["mosaic"] = 0.0
+		_has_warp = false
 	_effects_zero = true
-	_ghost_alpha = 1.0
 	_has_non_ghost = false
-	_has_warp = false
-	_hue_eff = 0.0
-	_bri_eff = 0.0
 	if actor.visible:
 		_material_dirty = false
 		_sync_material(actor, "", false)

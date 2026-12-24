@@ -1034,61 +1034,140 @@ export function matchPosStrokeRepeat(
 }
 
 export interface TrigCacheSpec {
-  key: string; // var scope + id
-  variable: any;
+  key: string; // 'var:stage:<id>' | 'var:local:<id>' | 'sub90:arg:<idx>' | 'sub90:var:<scope>:<id>'
+  slotKey: string; // actor-wide slot key (shares sub90 across procs!)
+  kind: 'var' | 'sub90_arg' | 'sub90_var';
+  variable?: any;
+  argIndex?: number;
+  afterBlock?: any; // top-level var.set block after which to refresh (for single-write sub90_var)
   slot: number;
   nativeTrig: boolean;
 }
 
-// Find scalar variables that are passed to BOTH op.cos and op.sin inside a
-// procedure (and never written inside that procedure), eligible for a 1-slot
-// exact floating-point equality cache on the actor.
+export function trigExprKey(argNode: any): { key: string; slotKey: string; kind: 'var' | 'sub90_arg' | 'sub90_var'; variable?: any; argIndex?: number } | null {
+  if (!argNode || typeof argNode !== 'object') return null;
+  const unwrap = (n: any): any => (n?.opcode === 'cast.toNumber' ? unwrap(n.inputs?.target) : n);
+  const inner = unwrap(argNode);
+  if (!inner || typeof inner !== 'object') return null;
+  if (inner.opcode === 'var.get' && inner.inputs?.variable) {
+    const v = inner.inputs.variable;
+    const vk = (v.scope === 'stage' ? 'stage:' : 'local:') + String(v.id);
+    return { key: 'var:' + vk, slotKey: 'var:' + vk, kind: 'var', variable: v };
+  }
+  if (inner.opcode === 'op.subtract') {
+    const left = unwrap(inner.inputs?.left);
+    const right = unwrap(inner.inputs?.right);
+    if (left?.opcode === 'constant' && Number(left.inputs?.value) === 90) {
+      if (right?.opcode === 'procedures.argument' && typeof right.inputs?.index === 'number') {
+        const idx = right.inputs.index;
+        return { key: `sub90:arg:${idx}`, slotKey: `sub90:arg:${idx}`, kind: 'sub90_arg', argIndex: idx };
+      }
+      if (right?.opcode === 'var.get' && right.inputs?.variable) {
+        const v = right.inputs.variable;
+        const vk = (v.scope === 'stage' ? 'stage:' : 'local:') + String(v.id);
+        return { key: 'sub90:var:' + vk, slotKey: 'sub90:var:' + vk, kind: 'sub90_var', variable: v };
+      }
+    }
+  }
+  return null;
+}
+
+// Find scalar variables or (90 - arg/var) expressions that are passed to BOTH
+// op.cos and op.sin inside a procedure, eligible for a 1-slot exact
+// floating-point equality cache on the actor.
 export function findTrigCacheVars(
   procBody: any[],
   isNativeTrig: (node: any) => boolean,
+  procEffects?: Map<string, { written: Set<string>; unsafe: boolean }>,
 ): Map<string, TrigCacheSpec> {
-  const written = new Set<string>();
-  const cosNodes = new Map<string, { variable: any; native: boolean; mixed: boolean }>();
-  const sinNodes = new Map<string, { variable: any; native: boolean; mixed: boolean }>();
+  const writeCount = new Map<string, number>();
+  const topWriteBlock = new Map<string, any>();
+  const topWriteIdx = new Map<string, number>();
+  const calleeWritten = new Set<string>();
+  let hasUnsafeCall = false;
+
+  type TrigRec = {
+    info: NonNullable<ReturnType<typeof trigExprKey>>;
+    native: boolean;
+    mixed: boolean;
+    firstTopIdx: number;
+  };
+  const cosNodes = new Map<string, TrigRec>();
+  const sinNodes = new Map<string, TrigRec>();
 
   function varKey(v: any): string {
     return (v.scope === 'stage' ? 'stage:' : 'local:') + String(v.id);
   }
-  function unwrapVar(node: any): any {
-    if (!node || typeof node !== 'object') return null;
-    if (node.opcode === 'var.get') return node.inputs.variable;
-    if (node.opcode === 'cast.toNumber') return unwrapVar(node.inputs.target);
-    return null;
-  }
-  function record(map: Map<string, { variable: any; native: boolean; mixed: boolean }>, v: any, native: boolean) {
-    const k = varKey(v);
-    const prev = map.get(k);
-    if (!prev) map.set(k, { variable: v, native, mixed: false });
-    else if (prev.native !== native) prev.mixed = true;
-  }
-  function walk(node: any) {
-    if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) { node.forEach(walk); return; }
-    if (node.opcode === 'var.set' && node.inputs?.variable) {
-      written.add(varKey(node.inputs.variable));
-    } else if (node.opcode === 'op.cos') {
-      const v = unwrapVar(node.inputs?.value);
-      if (v) record(cosNodes, v, isNativeTrig(node));
-    } else if (node.opcode === 'op.sin') {
-      const v = unwrapVar(node.inputs?.value);
-      if (v) record(sinNodes, v, isNativeTrig(node));
+  function record(map: Map<string, TrigRec>, info: NonNullable<ReturnType<typeof trigExprKey>>, native: boolean, topIdx: number) {
+    const prev = map.get(info.key);
+    if (!prev) map.set(info.key, { info, native, mixed: false, firstTopIdx: topIdx });
+    else {
+      if (prev.native !== native) prev.mixed = true;
+      if (topIdx < prev.firstTopIdx) prev.firstTopIdx = topIdx;
     }
-    for (const val of Object.values(node)) walk(val);
   }
-  walk(procBody);
+  function walk(node: any, topIdx: number, isTopLevel: boolean) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach((n) => walk(n, topIdx, false)); return; }
+    if ((node.opcode === 'var.set' || node.opcode === 'var.change' || node.opcode === 'control.for') && node.inputs?.variable) {
+      const vk = varKey(node.inputs.variable);
+      writeCount.set(vk, (writeCount.get(vk) || 0) + 1);
+      if (isTopLevel && node.opcode === 'var.set') {
+        topWriteBlock.set(vk, node);
+        topWriteIdx.set(vk, topIdx);
+      }
+    } else if (node.opcode === 'procedures.call') {
+      const pe = procEffects?.get(node.inputs?.variant);
+      if (!pe || pe.unsafe) hasUnsafeCall = true;
+      else for (const id of pe.written) calleeWritten.add(id);
+    } else if (node.opcode === 'op.cos') {
+      const info = trigExprKey(node.inputs?.value);
+      if (info) record(cosNodes, info, isNativeTrig(node), topIdx);
+    } else if (node.opcode === 'op.sin') {
+      const info = trigExprKey(node.inputs?.value);
+      if (info) record(sinNodes, info, isNativeTrig(node), topIdx);
+    }
+    for (const val of Object.values(node)) walk(val, topIdx, false);
+  }
+  if (Array.isArray(procBody)) {
+    for (let i = 0; i < procBody.length; i++) walk(procBody[i], i, true);
+  } else {
+    walk(procBody, 0, false);
+  }
 
   const result = new Map<string, TrigCacheSpec>();
   let slot = 0;
   for (const [key, c] of cosNodes) {
     const s = sinNodes.get(key);
-    if (!s || written.has(key) || c.mixed || s.mixed || c.native !== s.native) continue;
+    if (!s || c.mixed || s.mixed || c.native !== s.native) continue;
+    let afterBlock: any = undefined;
+    if (c.info.kind !== 'sub90_arg') {
+      const v = c.info.variable;
+      const vk = varKey(v);
+      const writes = writeCount.get(vk) || 0;
+      if (hasUnsafeCall || calleeWritten.has(String(v.id))) continue;
+      if (writes > 1) continue;
+      if (writes === 1) {
+        if (c.info.kind !== 'sub90_var') continue;
+        const wBlock = topWriteBlock.get(vk);
+        const wIdx = topWriteIdx.get(vk);
+        if (!wBlock || wIdx === undefined) continue;
+        const firstRead = Math.min(c.firstTopIdx, s.firstTopIdx);
+        if (firstRead <= wIdx) continue;
+        afterBlock = wBlock;
+      }
+    }
     slot++;
-    result.set(key, { key, variable: c.variable, slot, nativeTrig: c.native });
+    result.set(key, {
+      key,
+      slotKey: c.info.slotKey,
+      kind: c.info.kind,
+      variable: c.info.variable,
+      argIndex: c.info.argIndex,
+      afterBlock,
+      slot,
+      nativeTrig: c.native,
+    });
   }
   return result;
 }

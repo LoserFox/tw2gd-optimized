@@ -125,7 +125,7 @@ func _joined(job: ScriptThread) -> bool:
 	return true
 
 func _step(job: ScriptThread) -> bool:
-	if not active(job):
+	if job == null or job.state == 5 or job.restarted or job.stopped:
 		return false
 	var old_state := job.state
 	if old_state == 3 and frame < job.deadline:
@@ -139,7 +139,7 @@ func _step(job: ScriptThread) -> bool:
 	job.fuel = 2000000
 	if job.is_stepper:
 		if job.callback.call(job):
-			if active(job) and job.state == 1:
+			if job.state == 1 and not job.restarted and not job.stopped:
 				job.state = 2
 		else:
 			job.state = 5
@@ -223,7 +223,7 @@ func run_frame() -> void:
 		var n_threads := threads.size()
 		for read_idx in n_threads:
 			var job: ScriptThread = threads[read_idx]
-			if active(job):
+			if job != null and job.state != 5 and not job.restarted and not job.stopped:
 				if write != read_idx:
 					threads[write] = job
 					var by_site: Variant = _thread_index.get(job.actor)

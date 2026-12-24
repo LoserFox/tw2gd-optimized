@@ -15,6 +15,7 @@ import {
   matchPenWalkRepeat,
   matchPosStrokeRepeat,
   findTrigCacheVars,
+  trigExprKey,
   type TrigCacheSpec,
   type ContinuationFrame,
 } from './lift-bones.ts';
@@ -108,6 +109,34 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   const liftFree = lift?.mode === 'bones' && !probe ? (readability.contextFreeProcedures ? free : contextFreeProcedures(t)) : free;
   const liftPlan = analyzeTargetLift(t, Boolean(lift?.externallyObserved), liftFree as Set<string>, lift?.mode === 'bones' && !probe);
   let activeTrigCache: Map<string, TrigCacheSpec> | null = null;
+  let pendingTrigAfterBlock: Map<any, TrigCacheSpec[]> | null = null;
+  function emitTrigSpecPrelude(spec: TrigCacheSpec, indent = '    ') {
+    let aExpr: string;
+    if (spec.kind === 'sub90_arg') {
+      const pName = params[spec.argIndex!];
+      const numP = numericArg(owner?.variant, spec.argIndex!) ? pName : `number(${pName})`;
+      aExpr = `(90.0 - ${numP})`;
+    } else if (spec.kind === 'sub90_var') {
+      const vExpr = ref(spec.variable);
+      const numV = types?.stable(t, spec.variable) ? vExpr : `number(${vExpr})`;
+      aExpr = `(90.0 - ${numV})`;
+    } else {
+      const vExpr = ref(spec.variable);
+      aExpr = types?.stable(t, spec.variable) ? vExpr : `number(${vExpr})`;
+    }
+    const aTmp = `_ta_${spec.slot}`;
+    lines.push(`${indent}var ${aTmp}: float = ${aExpr}`);
+    lines.push(`${indent}if ${aTmp} != _trig_ang_${spec.slot}:`);
+    lines.push(`${indent}    _trig_ang_${spec.slot} = ${aTmp}`);
+    if (spec.nativeTrig) {
+      lines.push(`${indent}    var _tr_${spec.slot} := deg_to_rad(${aTmp})`);
+      lines.push(`${indent}    _trig_cos_${spec.slot} = cos(_tr_${spec.slot})`);
+      lines.push(`${indent}    _trig_sin_${spec.slot} = sin(_tr_${spec.slot})`);
+    } else {
+      lines.push(`${indent}    _trig_cos_${spec.slot} = scratch_cos(${aTmp})`);
+      lines.push(`${indent}    _trig_sin_${spec.slot} = scratch_sin(${aTmp})`);
+    }
+  }
   const trigCacheDecls: string[] = [];
   const trigCacheByProc = new Map<string, Map<string, TrigCacheSpec>>();
   let nextTrigSlot = 0;
@@ -179,31 +208,73 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   const knownFloatVars = new Set<string>();
   const procLocalWrites = new Map<string, Set<string>>();
   {
+    const isFloatPreservingExpr = (x: any, selfVarId: string, variant: string): boolean => {
+      if (!x || typeof x !== 'object') return false;
+      const raw = x.opcode === 'cast.toNumber' ? x.inputs?.target : x;
+      if (!raw || typeof raw !== 'object') return false;
+      const op = raw.opcode, a = raw.inputs;
+      if (op === 'constant') {
+        if (typeof a.value === 'number') return Number.isFinite(a.value) && Math.abs(a.value) < 1e100;
+        if (x.opcode === 'cast.toNumber' && typeof a.value === 'string') {
+          const trimmed = a.value.trim();
+          if (trimmed === '') return true;
+          const n = Number(trimmed);
+          return Number.isFinite(n) && Math.abs(n) < 1e100;
+        }
+        return false;
+      }
+      if (op === 'var.get') {
+        const v = a.variable;
+        if (!v) return false;
+        if (types?.stable(t, v)) return true;
+        return v.scope !== 'stage' && String(v.id) === selfVarId;
+      }
+      if (op === 'procedures.argument') return Boolean(numericArg(variant, a.index));
+      if (op === 'cast.toNumber') return isFloatPreservingExpr(a.target, selfVarId, variant);
+      if (op === 'op.add' || op === 'op.subtract' || op === 'op.multiply') {
+        return isFloatPreservingExpr(a.left, selfVarId, variant) && isFloatPreservingExpr(a.right, selfVarId, variant);
+      }
+      if (op === 'op.sin' || op === 'op.cos' || op === 'op.abs' || op === 'op.floor' || op === 'op.ceiling' || op === 'op.round') {
+        return isFloatPreservingExpr(a.value, selfVarId, variant);
+      }
+      if (op === 'op.divide' || op === 'op.mod') {
+        const r = a.right?.opcode === 'cast.toNumber' ? a.right.inputs?.target : a.right;
+        const rn = r?.opcode === 'constant' ? Number(r.inputs?.value) : NaN;
+        return isFloatPreservingExpr(a.left, selfVarId, variant) && Number.isFinite(rn) && rn !== 0 && Math.abs(rn) < 1e100;
+      }
+      return false;
+    };
     const computeWrites = (variant: string, visiting = new Set<string>()): Set<string> | null => {
       if (procLocalWrites.has(variant)) return procLocalWrites.get(variant)!;
       if (!free.has(variant) || visiting.has(variant)) return null;
       const p = procs.get(variant);
       if (!p) return null;
       visiting.add(variant);
-      const written = new Set<string>();
+      const killed = new Set<string>();
       const scan = (node: any): boolean => {
         if (!node || typeof node !== 'object') return true;
         if (Array.isArray(node)) return node.every(scan);
-        if (node.opcode === 'var.set' || node.opcode === 'control.for') {
+        if (node.opcode === 'var.set') {
           const v = node.inputs?.variable;
-          if (v && v.scope !== 'stage') written.add(String(v.id));
+          if (v && v.scope !== 'stage') {
+            const id = String(v.id);
+            if (!isFloatPreservingExpr(node.inputs?.value, id, variant)) killed.add(id);
+          }
+        } else if (node.opcode === 'control.for') {
+          const v = node.inputs?.variable;
+          if (v && v.scope !== 'stage') killed.add(String(v.id));
         } else if (node.opcode === 'procedures.call') {
           const sub = computeWrites(node.inputs.variant, visiting);
           if (!sub) return false;
-          for (const id of sub) written.add(id);
+          for (const id of sub) killed.add(id);
         }
         return Object.values(node).every(scan);
       };
       const ok = scan(p.body);
       visiting.delete(variant);
       if (!ok) return null;
-      procLocalWrites.set(variant, written);
-      return written;
+      procLocalWrites.set(variant, killed);
+      return killed;
     };
     for (const p of t.procedures) computeWrites(p.variant);
   }
@@ -472,7 +543,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     }
     for (const block of blocks || []) {
       const op = block.opcode;
-      if (op === 'var.set' || op === 'var.change') {
+      if (op === 'var.set' || op === 'var.change' || op === 'control.for') {
         const v = block.inputs.variable;
         if (v) {
           effects.written.add(String(v.id));
@@ -496,7 +567,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         }
       } else if (op && !op.startsWith('motion.') && !op.startsWith('looks.') &&
                  !op.startsWith('pen.') && op !== 'control.if' &&
-                 op !== 'control.repeat' && op !== 'control.while' && op !== 'control.for') {
+                 op !== 'control.repeat' && op !== 'control.while' && op !== 'control.for' &&
+                 op !== 'control.stopScript' && op !== 'noop') {
         effects.unsafe = true;
       }
       if (block.inputs) {
@@ -517,7 +589,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   const procEffects = new Map<string, {written: Set<string>, listsWritten: Set<string>, unsafe: boolean, unknown: boolean, calls: Set<string>}>();
   for (const p of t.procedures) {
     const eff = {written: new Set<string>(), listsWritten: new Set<string>(), unsafe: Boolean(p.yields), unknown: false, calls: new Set<string>()};
-    scanEffects(p.body?.blocks, eff, eff.calls);
+    scanEffects(Array.isArray(p.body) ? p.body : p.body?.blocks, eff, eff.calls);
     procEffects.set(p.variant, eff);
   }
   let peChanged = true;
@@ -732,10 +804,9 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     const site=operatorMap?.byId.get(operatorMap.nodes.get(node));
     if(site)site.line=lines.length+1;
     if (activeTrigCache && (op === 'op.sin' || op === 'op.cos')) {
-      const inner = a.value?.opcode === 'cast.toNumber' ? a.value.inputs.target : a.value;
-      if (inner?.opcode === 'var.get') {
-        const v = inner.inputs.variable;
-        const spec = activeTrigCache.get((v.scope === 'stage' ? 'stage:' : 'local:') + String(v.id));
+      const tk = trigExprKey(a.value);
+      if (tk) {
+        const spec = activeTrigCache.get(tk.key);
         if (spec) return `_trig_${op.slice(3)}_${spec.slot}`;
       }
     }
@@ -917,9 +988,13 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           numericArg(owner.variant,a.target.inputs.index)
         )
           return expr(a.target);
-        if (readability.collapseCasts && isFloatResult(a.target) && isSimpleRead(a.target)) {
+        if (readability.collapseCasts && isFloatResult(a.target)) {
           const v = expr(a.target);
-          return `(0.0 if is_nan(${v}) else ${v})`;
+          if (tempNonNaN.has(v)) return v;
+          if (isSimpleRead(a.target) || /^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) {
+            return `(0.0 if is_nan(${v}) else ${v})`;
+          }
+          return `number(${v})`;
         }
         return `number(${expr(a.target)})`;
       case 'cast.toString':
@@ -1194,7 +1269,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       }
       // Fuse contiguous setXY -> setDirection -> setSize -> switchCostume [-> stamp]
       // into a single Actor.set_pose() call to eliminate 4-5 GDScript method dispatches.
-      if (!skipVisualInVariant && !probe && !activeSegBatch && index + 3 < blocks.length &&
+      if (!skipVisualInVariant && !positionFnOverride && !probe && !activeSegBatch && index + 3 < blocks.length &&
           b.opcode === 'motion.setXY' &&
           blocks[index + 1].opcode === 'motion.setDirection' &&
           blocks[index + 2].opcode === 'looks.setSize' &&
@@ -1965,7 +2040,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             if (entry.lists.has(id)) reuseCache.delete(key);
         } else if (b.opcode === 'procedures.call') {
           const pe = procEffects.get(a.variant);
-          if (pe && !pe.unsafe && !pe.unknown) {
+          if (pe && !pe.unsafe) {
             for (const [key, entry] of reuseCache) {
               let dirty = false;
               for (const dep of entry.deps) if (pe.written.has(dep)) { dirty = true; break; }
@@ -1976,6 +2051,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         } else if (b.opcode && (b.opcode.startsWith('motion.') || b.opcode.startsWith('looks.') || b.opcode.startsWith('pen.') || b.opcode === 'noop')) {
           // Pure visual/motion/pen operations never mutate Scratch variables or lists.
         } else reuseCache.clear();
+        if (pendingTrigAfterBlock?.has(b)) {
+          const specs = pendingTrigAfterBlock.get(b)!;
+          if (!activeTrigCache) activeTrigCache = new Map();
+          for (const spec of specs) {
+            emitTrigSpecPrelude(spec, '    '.repeat(depth));
+            activeTrigCache.set(spec.key, spec);
+          }
+        }
       }
       if (lines.length === emittedBefore) emit('pass');
       reuseCache = outerCache;
@@ -2195,22 +2278,21 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       lines.push('        '+finish(), '    clock.hot_fallbacks += 1');
     }
     function emitTrigCachePrelude(cache: Map<string, TrigCacheSpec>, indent = '    ') {
-      for (const spec of cache.values()) {
-        const vExpr = ref(spec.variable);
-        const aExpr = types?.stable(t, spec.variable) ? vExpr : `number(${vExpr})`;
-        const aTmp = `_ta_${spec.slot}`;
-        lines.push(`${indent}var ${aTmp}: float = ${aExpr}`);
-        lines.push(`${indent}if ${aTmp} != _trig_ang_${spec.slot}:`);
-        lines.push(`${indent}    _trig_ang_${spec.slot} = ${aTmp}`);
-        if (spec.nativeTrig) {
-          lines.push(`${indent}    var _tr_${spec.slot} := deg_to_rad(${aTmp})`);
-          lines.push(`${indent}    _trig_cos_${spec.slot} = cos(_tr_${spec.slot})`);
-          lines.push(`${indent}    _trig_sin_${spec.slot} = sin(_tr_${spec.slot})`);
+      const immediate = new Map<string, TrigCacheSpec>();
+      let afterMap: Map<any, TrigCacheSpec[]> | null = null;
+      for (const [k, spec] of cache) {
+        if (spec.afterBlock) {
+          if (!afterMap) afterMap = new Map();
+          const list = afterMap.get(spec.afterBlock);
+          if (list) list.push(spec);
+          else afterMap.set(spec.afterBlock, [spec]);
         } else {
-          lines.push(`${indent}    _trig_cos_${spec.slot} = scratch_cos(${aTmp})`);
-          lines.push(`${indent}    _trig_sin_${spec.slot} = scratch_sin(${aTmp})`);
+          emitTrigSpecPrelude(spec, indent);
+          immediate.set(k, spec);
         }
       }
+      activeTrigCache = immediate.size ? immediate : null;
+      pendingTrigAfterBlock = afterMap;
     }
     if (useStepper) {
       stepperHatFns.add(fn);
@@ -2363,15 +2445,16 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       }
       stepperMode = false;
     } else {
-      if (liftPlan.enabled && !probe && s.variant && liftPlan.positioners.has(s.variant)) {
+      if (liftPlan.enabled && !probe && s.variant && free.has(s.variant)) {
         const isNativeTrig = (node: any) => Boolean(
           operatorMap && operators.functionMode === 'trial' && operators.proven.has(operatorMap.nodes.get(node))
         );
-        const rawCache = findTrigCacheVars(s.body, isNativeTrig);
+        const rawCache = findTrigCacheVars(s.body, isNativeTrig, procEffects);
         if (rawCache.size) {
           const allocated = new Map<string, TrigCacheSpec>();
           for (const [k, spec] of rawCache) {
-            const slotKey = `${k}\0${spec.nativeTrig ? 1 : 0}`;
+            const baseKey = spec.kind === 'sub90_arg' ? `${spec.slotKey}:${s.variant}` : spec.slotKey;
+            const slotKey = `${baseKey}\0${spec.nativeTrig ? 1 : 0}`;
             let slot = trigSlotByKey.get(slotKey);
             if (slot === undefined) {
               nextTrigSlot++;
@@ -2386,7 +2469,6 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             allocated.set(k, { ...spec, slot });
           }
           trigCacheByProc.set(s.variant, allocated);
-          activeTrigCache = allocated;
           emitTrigCachePrelude(allocated);
         }
       }
@@ -2399,6 +2481,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       stack(bodyToEmit);
       foldedInitialDir = null;
       activeTrigCache = null;
+      pendingTrigAfterBlock = null;
       if (probe) capture(s.variant ? 'exit' : 'done');
       if (s.variant && !commands.has(s.variant)) lines.push('    return ""');
       if (!s.variant && !lines.slice(scriptBodyStart).some((l) => /\bawait\b/.test(l))) {
@@ -2460,23 +2543,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         lines.push(...fallbackLines);
         const cache = trigCacheByProc.get(posVar) || null;
         if (cache) {
-          activeTrigCache = cache;
-          for (const spec of cache.values()) {
-            const vExpr = ref(spec.variable);
-            const aExpr = types?.stable(t, spec.variable) ? vExpr : `number(${vExpr})`;
-            const aTmp = `_ta_${spec.slot}`;
-            lines.push(`    var ${aTmp}: float = ${aExpr}`);
-            lines.push(`    if ${aTmp} != _trig_ang_${spec.slot}:`);
-            lines.push(`        _trig_ang_${spec.slot} = ${aTmp}`);
-            if (spec.nativeTrig) {
-              lines.push(`        var _tr_${spec.slot} := deg_to_rad(${aTmp})`);
-              lines.push(`        _trig_cos_${spec.slot} = cos(_tr_${spec.slot})`);
-              lines.push(`        _trig_sin_${spec.slot} = sin(_tr_${spec.slot})`);
-            } else {
-              lines.push(`        _trig_cos_${spec.slot} = scratch_cos(${aTmp})`);
-              lines.push(`        _trig_sin_${spec.slot} = scratch_sin(${aTmp})`);
+          const immediate = new Map<string, TrigCacheSpec>();
+          for (const [k, spec] of cache) {
+            if (!spec.afterBlock) {
+              emitTrigSpecPrelude(spec, '    ');
+              immediate.set(k, spec);
             }
           }
+          activeTrigCache = immediate.size ? immediate : null;
         }
         positionFnOverride = posFn;
         skipVisualInVariant = skipVis;
@@ -2492,60 +2566,44 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         skipVisualInVariant = 0;
         skipStampIfIndex = -1;
         activeTrigCache = null;
+        pendingTrigAfterBlock = null;
       }
     }
-    for (const mvVar of liftPlan.usedSegVariants) {
+    const emitMoverVariant = (mvVar: string, suffix: string) => {
       const s = procs.get(mvVar);
       const mv = liftPlan.movers.get(mvVar);
-      if (!s || !mv) continue;
+      if (!s || !mv) return;
       owner = s;
       exprEmit = null;
       current = s.id;
+      tempFloat.clear();
+      knownFloatVars.clear();
       const argName = symbols();
       params = s.args.map((a, i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
       const sigParams = [...(context(s.variant) ? ['_ctx'] : []), ...params.map((p, i) => p + (numericArg(s.variant, i) ? ': float' : ': Variant'))].join(', ');
-      lines.push('', `func ${s.fn}__seg(${sigParams}) -> void:`);
-      // Emit all leading var.set statements normally, then call positioner__seg.
+      lines.push('', `func ${s.fn}${suffix}(${sigParams}) -> void:`);
+      const cache = trigCacheByProc.get(mvVar) || null;
+      if (cache) {
+        const immediate = new Map<string, TrigCacheSpec>();
+        for (const [k, spec] of cache) {
+          if (!spec.afterBlock) {
+            emitTrigSpecPrelude(spec, '    ');
+            immediate.set(k, spec);
+          }
+        }
+        activeTrigCache = immediate.size ? immediate : null;
+      }
       if (mv.callIndex > 0) stack(s.body.slice(0, mv.callIndex));
       const callBlock = s.body[mv.callIndex];
       exprEmit = (line) => lines.push('    ' + line);
-      lines.push('    ' + procCall(callBlock.inputs, false, '__seg'));
+      lines.push('    ' + procCall(callBlock.inputs, false, suffix));
       exprEmit = null;
-    }
-    for (const mvVar of liftPlan.usedSegVisVariants) {
-      const s = procs.get(mvVar);
-      const mv = liftPlan.movers.get(mvVar);
-      if (!s || !mv) continue;
-      owner = s;
-      exprEmit = null;
-      current = s.id;
-      const argName = symbols();
-      params = s.args.map((a, i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
-      const sigParams = [...(context(s.variant) ? ['_ctx'] : []), ...params.map((p, i) => p + (numericArg(s.variant, i) ? ': float' : ': Variant'))].join(', ');
-      lines.push('', `func ${s.fn}__seg_vis(${sigParams}) -> void:`);
-      if (mv.callIndex > 0) stack(s.body.slice(0, mv.callIndex));
-      const callBlock = s.body[mv.callIndex];
-      exprEmit = (line) => lines.push('    ' + line);
-      lines.push('    ' + procCall(callBlock.inputs, false, '__seg_vis'));
-      exprEmit = null;
-    }
-    for (const mvVar of liftPlan.usedMoverPosVariants) {
-      const s = procs.get(mvVar);
-      const mv = liftPlan.movers.get(mvVar);
-      if (!s || !mv) continue;
-      owner = s;
-      exprEmit = null;
-      current = s.id;
-      const argName = symbols();
-      params = s.args.map((a, i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
-      const sigParams = [...(context(s.variant) ? ['_ctx'] : []), ...params.map((p, i) => p + (numericArg(s.variant, i) ? ': float' : ': Variant'))].join(', ');
-      lines.push('', `func ${s.fn}__pos(${sigParams}) -> void:`);
-      if (mv.callIndex > 0) stack(s.body.slice(0, mv.callIndex));
-      const callBlock = s.body[mv.callIndex];
-      exprEmit = (line) => lines.push('    ' + line);
-      lines.push('    ' + procCall(callBlock.inputs, false, '__pos'));
-      exprEmit = null;
-    }
+      activeTrigCache = null;
+      pendingTrigAfterBlock = null;
+    };
+    for (const mvVar of liftPlan.usedSegVariants) emitMoverVariant(mvVar, '__seg');
+    for (const mvVar of liftPlan.usedSegVisVariants) emitMoverVariant(mvVar, '__seg_vis');
+    for (const mvVar of liftPlan.usedMoverPosVariants) emitMoverVariant(mvVar, '__pos');
   }
   if (trigCacheDecls.length) {
     lines.splice(trigDeclAnchor, 0, ...trigCacheDecls);

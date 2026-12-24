@@ -1,8 +1,8 @@
 import twEnums from 'scratch-vm/src/compiler/enums.js';
 const { InputType } = twEnums;
 
-const MAX_CLONES_PER_PROC = 6;
-const MAX_PASSES = 4;
+const MAX_CLONES_PER_PROC = 12;
+const MAX_PASSES = 6;
 
 function isSimpleConst(val: any): boolean {
   if (typeof val === 'boolean') return true;
