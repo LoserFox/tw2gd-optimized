@@ -145,19 +145,54 @@ static func limit_precision(value: float) -> float:
 	var rounded:=round_value(value)
 	return rounded if absf(value-rounded)<1e-9 else value
 
+static var _sin_a0: float = NAN
+static var _sin_v0: float = 0.0
+static var _sin_a1: float = NAN
+static var _sin_v1: float = 0.0
+static var _cos_a0: float = NAN
+static var _cos_v0: float = 1.0
+static var _cos_a1: float = NAN
+static var _cos_v1: float = 1.0
+
 static func sin_deg(value: float) -> float:
+	if value != 0.0:
+		if value == _sin_a0:
+			return _sin_v0
+		if value == _sin_a1:
+			return _sin_v1
 	var v := sin(PI * value / 180.0) * 1.0e10
+	var res: float
 	if v >= -0.5 and v < 0.0:
-		return -0.0
-	var base := floorf(v)
-	return (base + 1.0 if v - base >= 0.5 else base) / 1.0e10
+		res = -0.0
+	else:
+		var base := floorf(v)
+		res = (base + 1.0 if v - base >= 0.5 else base) / 1.0e10
+	if value != 0.0 and is_finite(value):
+		_sin_a1 = _sin_a0
+		_sin_v1 = _sin_v0
+		_sin_a0 = value
+		_sin_v0 = res
+	return res
 
 static func cos_deg(value: float) -> float:
+	if value != 0.0:
+		if value == _cos_a0:
+			return _cos_v0
+		if value == _cos_a1:
+			return _cos_v1
 	var v := cos(PI * value / 180.0) * 1.0e10
+	var res: float
 	if v >= -0.5 and v < 0.0:
-		return -0.0
-	var base := floorf(v)
-	return (base + 1.0 if v - base >= 0.5 else base) / 1.0e10
+		res = -0.0
+	else:
+		var base := floorf(v)
+		res = (base + 1.0 if v - base >= 0.5 else base) / 1.0e10
+	if value != 0.0 and is_finite(value):
+		_cos_a1 = _cos_a0
+		_cos_v1 = _cos_v0
+		_cos_a0 = value
+		_cos_v0 = res
+	return res
 
 static func add(a: Variant, b: Variant) -> float:
 	if a is float and b is float and not is_nan(a) and not is_nan(b):

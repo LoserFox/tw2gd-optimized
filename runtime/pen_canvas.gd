@@ -346,12 +346,28 @@ func draw_segments(segments: PackedVector2Array, diameter: float, ink: Color) ->
 			stroke(segments[i], segments[i + 1], diameter, ink)
 			i += 2
 		return
-	if not headless:
+	if not headless or (analytic_enabled and analytic_valid):
 		var shifted := PackedVector2Array()
 		shifted.resize(n)
+		var x0 := INF
+		var y0 := INF
+		var x1 := -INF
+		var y1 := -INF
 		for i in n:
-			shifted[i] = segments[i] + origin
-		pending.append([2, shifted, diameter, ink])
+			var pt := segments[i] + origin
+			shifted[i] = pt
+			if pt.x < x0: x0 = pt.x
+			if pt.y < y0: y0 = pt.y
+			if pt.x > x1: x1 = pt.x
+			if pt.y > y1: y1 = pt.y
+		var cmd := [2, shifted, diameter, ink, x0, y0, x1, y1]
+		if not headless:
+			pending.append(cmd)
+		elif analytic_flushed.size() >= ANALYTIC_MAX_OPS:
+			analytic_valid = false
+			analytic_flushed.clear()
+		else:
+			analytic_flushed.append(cmd)
 
 func stamp(actor: Node2D) -> void:
 	if not actor.texture:

@@ -278,8 +278,31 @@ function stateTypes(targets, useNumericArgs = false) {
     for(const child of Object.values(value))walk(child,t,ownerVariant);
   }
   for(const t of targets) {
-    for(const s of t.scripts)walk(s.body,t,null);
-    for(const p of t.procedures)walk(p.body,t,p.variant);
+    // Only walk procedures reachable from hat scripts; dead/uncalled procedures
+    // cannot execute at runtime and should not poison variable types.
+    const procByVar = new Map(t.procedures.map(p => [p.variant, p]));
+    const reachable = new Set<string>();
+    const queue: any[] = [];
+    const scanCalls = (node: any) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.opcode === 'procedures.call') {
+        const v = node.inputs?.variant;
+        if (v && procByVar.has(v) && !reachable.has(v)) {
+          reachable.add(v);
+          queue.push(procByVar.get(v));
+        }
+      }
+      for (const c of Object.values(node)) scanCalls(c);
+    };
+    for (const s of t.scripts) {
+      walk(s.body, t, null);
+      scanCalls(s.body);
+    }
+    while (queue.length) {
+      const p = queue.pop();
+      walk(p.body, t, p.variant);
+      scanCalls(p.body);
+    }
   }
   // Propagate name-sensitivity backward through variable copies and calls.
   let taintChanged = true;

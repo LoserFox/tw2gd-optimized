@@ -1264,6 +1264,9 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 				var seg_count := 1
 				var segs: PackedVector2Array
 				if kind == 2:
+					if cmd.size() > 7:
+						if cmd[6] + pad < own_x0 or cmd[4] - pad > own_x1 or cmd[7] + pad < own_y0 or cmd[5] - pad > own_y1:
+							continue
 					segs = cmd[1]
 					seg_count = segs.size() >> 1
 				var color_parsed := false

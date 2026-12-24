@@ -12,6 +12,8 @@ import {
   matchPenDownTree,
   matchDirectSegment,
   matchLoopSegmentBatch,
+  matchPenWalkRepeat,
+  matchPosStrokeRepeat,
   findTrigCacheVars,
   type TrigCacheSpec,
   type ContinuationFrame,
@@ -111,7 +113,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   let nextTrigSlot = 0;
   let foldedInitialDir: number | null = null;
   let positionFnOverride: string | null = null;
-  let skipVisualInVariant = false;
+  let skipVisualInVariant: 0 | 1 | 2 = 0;
   let skipStampIfIndex = -1;
   let activeSegBatch: string | null = null;
   let activeSegCallNodes: Map<any, '__seg' | '__seg_vis'> | null = null;
@@ -1045,7 +1047,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       if (readability.sourceMap && current != null) metadata.blocks.push({id:current,owner:owner.variant||owner.id,line:lines.length+1});
       const a = b.inputs;
       if (skipVisualInVariant) {
-        if (b.opcode === 'motion.setDirection' || b.opcode === 'looks.setSize' ||
+        if ((skipVisualInVariant === 1 && b.opcode === 'motion.setDirection') ||
+            b.opcode === 'looks.setSize' ||
             b.opcode === 'looks.changeSize' || b.opcode === 'looks.switchCostume' ||
             b.opcode === 'looks.nextCostume') {
           continue;
@@ -1220,6 +1223,150 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         case 'control.repeat':
         case 'control.while': {
           const willYield = scheduled ? (!owner.warp || Boolean(a.warpTimer)) : Boolean(b.yields);
+          const penWalk = (b.opcode === 'control.repeat' && !skipVisualInVariant && !activeSegBatch && !probe)
+            ? matchPenWalkRepeat(a.do.blocks, willYield, liftPlan) : null;
+          const posStroke = (!penWalk && b.opcode === 'control.repeat' && !skipVisualInVariant && !activeSegBatch && !probe)
+            ? matchPosStrokeRepeat(blocks, index, a.do.blocks, willYield, liftPlan, owner?.variant || null, liftConts) : null;
+          if (penWalk || posStroke) {
+            const hoists = hoistLoopInvariants(a.do.blocks, willYield);
+            const savedTemps = loopTemps;
+            loopTemps = new Map(savedTemps);
+            for (const hoist of hoists) {
+              const temp = name('hoist_', hoist.node.opcode.startsWith('op.') ? hoist.node.opcode.slice(3) : 'value');
+              const isFl = isFloatResult(hoist.node);
+              emit(`var ${temp}${isFl ? ': float' : ''} = ${expr(hoist.node)}`);
+              if (isStaticFloat(hoist.node, false)) tempFloat.add(temp);
+              if (isNonNaNFloat(hoist.node, false)) tempNonNaN.add(temp);
+              loopTemps.set(hoist.key, temp);
+            }
+            const n = a.times;
+            const direct = profile.literalRepeat && n.opcode === 'constant' &&
+              (n.type & ~InputType.NUMBER_WHOLE) === 0 && Number.isSafeInteger(n.inputs.value);
+            const countExpr = direct ? String(n.inputs.value) : `int(scratch_round(${expr(n)}))`;
+            const nVar = name('walk_n_', 'count');
+            const needFuel = Boolean(scheduled && owner.warp && !a.warpTimer);
+            emit(`var ${nVar}: int = ${countExpr}`);
+            const fuelGuard = needFuel ? ` and _ctx.fuel >= ${nVar}` : '';
+            emit(`if not (clock.renderer_semantics and clock.renderer_fencing) and not (pen_comp and pen_comp.pen_is_down)${fuelGuard}:`);
+            if (penWalk) {
+              emit(`    if ${nVar} > 0:`);
+              if (needFuel) emit(`        _ctx.fuel -= ${nVar}`);
+              const ptsVar = name('walk_pts_', 'pts');
+              const cxVar = name('walk_x_', 'x');
+              const cyVar = name('walk_y_', 'y');
+              const chVar = name('walk_h_', 'h');
+              const piVar = name('walk_i_', 'i');
+              emit(`        var ${ptsVar} := PackedVector2Array()`);
+              emit(`        ${ptsVar}.resize(${nVar} * ${penWalk.segsPerIter * 2})`);
+              emit(`        var ${cxVar}: float = scratch_x`);
+              emit(`        var ${cyVar}: float = scratch_y`);
+              emit(`        var ${chVar}: float = heading`);
+              const stepVars: { dx: string; dy: string; penDown: boolean }[] = [];
+              const prevEmit = exprEmit;
+              exprEmit = (line) => emit('        ' + line);
+              for (let oi = 0; oi < penWalk.ops.length; oi++) {
+                const op = penWalk.ops[oi];
+                if (op.kind === 'turn') {
+                  emit(`        ${chVar} = fposmod(${chVar} + (${literal(op.delta!)}) + 179.0, 360.0) - 179.0`);
+                } else {
+                  const radV = name('walk_r_', 'rad');
+                  const dV = name('walk_d_', 'dist');
+                  const dxV = name('walk_dx_', 'dx');
+                  const dyV = name('walk_dy_', 'dy');
+                  emit(`        var ${radV}: float = deg_to_rad(90.0 - ${chVar})`);
+                  emit(`        var ${dV}: float = ${expr(op.distExpr)}`);
+                  emit(`        var ${dxV}: float = cos(${radV}) * ${dV}`);
+                  emit(`        var ${dyV}: float = sin(${radV}) * ${dV}`);
+                  stepVars.push({ dx: dxV, dy: dyV, penDown: Boolean(op.penDown) });
+                }
+              }
+              exprEmit = prevEmit;
+              emit(`        var ${piVar}: int = 0`);
+              emit(`        for _i${depth} in range(${nVar}):`);
+              for (const sv of stepVars) {
+                if (sv.penDown) {
+                  emit(`            ${ptsVar}[${piVar}] = Vector2(${cxVar}, ${cyVar})`);
+                  emit(`            ${cxVar} += ${sv.dx}`);
+                  emit(`            ${cyVar} += ${sv.dy}`);
+                  emit(`            ${ptsVar}[${piVar} + 1] = Vector2(${cxVar}, ${cyVar})`);
+                  emit(`            ${piVar} += 2`);
+                } else {
+                  emit(`            ${cxVar} += ${sv.dx}`);
+                  emit(`            ${cyVar} += ${sv.dy}`);
+                }
+              }
+              emit(`        turn_to(${chVar})`);
+              emit(`        set_xy_fast(${cxVar}, ${cyVar})`);
+              emit(`        pen_draw_segments(${ptsVar})`);
+            } else if (posStroke) {
+              emit(`    if ${nVar} > 0:`);
+              if (needFuel) emit(`        _ctx.fuel -= ${nVar}`);
+              const ptsVar = name('stroke_pts_', 'pts');
+              const piVar = name('stroke_i_', 'i');
+              emit(`        var ${ptsVar} := PackedVector2Array()`);
+              emit(`        ${ptsVar}.resize(${nVar} * 2)`);
+              emit(`        var ${piVar}: int = 0`);
+              emit(`        for _i${depth} in range(${nVar}):`);
+              const loopEff = loopEffects(a.do.blocks);
+              if (loopEff.unsafe || loopEff.unknown) knownFloatVars.clear();
+              else for (const id of loopEff.written) knownFloatVars.delete(id);
+              const prevEmit = exprEmit;
+              exprEmit = (line) => emit('            ' + line);
+              emit('            ' + procCall(posStroke.posCall.inputs, false, '__pos_dir'));
+              const radV = name('stroke_r_', 'rad');
+              const dV = name('stroke_d_', 'dist');
+              const nxV = name('stroke_nx_', 'nx');
+              const nyV = name('stroke_ny_', 'ny');
+              emit(`            var ${radV}: float = deg_to_rad(90.0 - heading)`);
+              emit(`            var ${dV}: float = ${expr(posStroke.stepExpr)}`);
+              emit(`            var ${nxV}: float = scratch_x + cos(${radV}) * ${dV}`);
+              emit(`            var ${nyV}: float = scratch_y + sin(${radV}) * ${dV}`);
+              if (posStroke.penCond) {
+                const condExpr = expr(posStroke.penCond);
+                const condTest = posStroke.drawWhenTrue ? condExpr : `not (${condExpr})`;
+                emit(`            if ${condTest}:`);
+                emit(`                ${ptsVar}[${piVar}] = Vector2(scratch_x, scratch_y)`);
+                emit(`                ${ptsVar}[${piVar} + 1] = Vector2(${nxV}, ${nyV})`);
+                emit(`                ${piVar} += 2`);
+              } else {
+                emit(`            ${ptsVar}[${piVar}] = Vector2(scratch_x, scratch_y)`);
+                emit(`            ${ptsVar}[${piVar} + 1] = Vector2(${nxV}, ${nyV})`);
+                emit(`            ${piVar} += 2`);
+              }
+              emit(`            _moving_pair = true`);
+              emit(`            scratch_x = ${nxV}`);
+              emit(`            scratch_y = ${nyV}`);
+              emit(`            _moving_pair = false`);
+              exprEmit = prevEmit;
+              if (posStroke.trailingBlocks.length) {
+                stack(posStroke.trailingBlocks, depth + 3);
+              }
+              emit(`        if ${piVar} < ${ptsVar}.size():`);
+              emit(`            ${ptsVar}.resize(${piVar})`);
+              emit(`        if ${piVar} >= 2:`);
+              emit(`            pen_draw_segments(${ptsVar})`);
+              emit(`        if visible and clock:`);
+              emit(`            clock.mark_redraw()`);
+            }
+            emit('else:');
+            emit(`    for _i${depth} in range(${nVar}):`);
+            if (needFuel) {
+              emit('        _ctx.fuel -= 1');
+              emit('        if _ctx.fuel < 0:');
+              emit('            clock.exhaust_fuel(_ctx)');
+              emit('            ' + finish());
+            }
+            const loopEff = loopEffects(a.do.blocks);
+            if (willYield || loopEff.unsafe || loopEff.unknown) knownFloatVars.clear();
+            else for (const id of loopEff.written) knownFloatVars.delete(id);
+            liftConts.push({ kind: 'loop', blocks, index: index + 1, loopBody: a.do.blocks });
+            stack(a.do.blocks, depth + 2);
+            liftConts.pop();
+            if (willYield || loopEff.unsafe || loopEff.unknown) knownFloatVars.clear();
+            else for (const id of loopEff.written) knownFloatVars.delete(id);
+            loopTemps = savedTemps;
+            break;
+          }
           const loopBatch = (b.opcode === 'control.repeat' && !skipVisualInVariant && !activeSegBatch)
             ? matchLoopSegmentBatch(a.do.blocks, willYield, liftPlan) : null;
           let batchVar: string | null = null;
@@ -2096,11 +2243,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       params = s.args.map((a, i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
       const sigParams = [...(context(s.variant) ? ['_ctx'] : []), ...params.map((p, i) => p + (numericArg(s.variant, i) ? ': float' : ': Variant'))].join(', ');
       const callArgs = [...(context(s.variant) ? ['_ctx'] : []), ...params].join(', ');
-      const variantsToEmit: [string, string, boolean, string[]][] = [
-        ['__pos', 'set_xy_fast', true, [`        ${s.fn}(${callArgs})`, '        return']],
+      const variantsToEmit: [string, string, 0 | 1 | 2, string[]][] = [
+        ['__pos', 'set_xy_fast', 1, [`        ${s.fn}(${callArgs})`, '        return']],
       ];
+      if (liftPlan.usedPosDirVariants.has(posVar)) {
+        variantsToEmit.push(['__pos_dir', 'set_xy_fast', 2, [`        ${s.fn}(${callArgs})`, '        return']]);
+      }
       if (needPosSeg.has(posVar)) {
-        variantsToEmit.push(['__seg', 'pen_draw_segment_from_current', true, [
+        variantsToEmit.push(['__seg', 'pen_draw_segment_from_current', 1, [
           '        pen_down()',
           `        ${s.fn}(${callArgs})`,
           '        pen_up()',
@@ -2108,7 +2258,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         ]]);
       }
       if (needPosSegVis.has(posVar)) {
-        variantsToEmit.push(['__seg_vis', 'pen_draw_segment_from_current', false, [
+        variantsToEmit.push(['__seg_vis', 'pen_draw_segment_from_current', 0, [
           '        pen_down()',
           `        ${s.fn}(${callArgs})`,
           '        pen_up()',
@@ -2145,14 +2295,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         skipVisualInVariant = skipVis;
         skipStampIfIndex = info.stampIfIndex;
         let bodyToEmit = s.body;
-        if (!skipVis && liftPlan.deadInitialTurns.has(posVar)) {
+        if (skipVis !== 1 && liftPlan.deadInitialTurns.has(posVar)) {
           foldedInitialDir = liftPlan.deadInitialTurns.get(posVar)!;
           bodyToEmit = s.body.slice(1);
         }
         stack(bodyToEmit);
         foldedInitialDir = null;
         positionFnOverride = null;
-        skipVisualInVariant = false;
+        skipVisualInVariant = 0;
         skipStampIfIndex = -1;
         activeTrigCache = null;
       }

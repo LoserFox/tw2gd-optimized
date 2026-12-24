@@ -54,6 +54,7 @@ export interface TargetLiftPlan {
   procOverwriteVisual: Set<string>;
   deadVisualExitProcs: Set<string>;
   usedPosVariants: Set<string>;
+  usedPosDirVariants: Set<string>;
   usedSegVariants: Set<string>;
   usedSegVisVariants: Set<string>;
   usedMoverPosVariants: Set<string>;
@@ -457,6 +458,7 @@ export function analyzeTargetLift(target: any, externallyObserved: boolean, free
     procOverwriteVisual,
     deadVisualExitProcs,
     usedPosVariants: new Set(),
+    usedPosDirVariants: new Set(),
     usedSegVariants: new Set(),
     usedSegVisVariants: new Set(),
     usedMoverPosVariants: new Set(),
@@ -851,6 +853,165 @@ export function matchLoopSegmentBatch(
   }
   if (!found || segIndex < 0) return null;
   return { segIndex, match: found };
+}
+
+export interface PenWalkOp {
+  kind: 'turn' | 'step';
+  delta?: number;       // for 'turn'
+  distExpr?: any;       // for 'step'
+  penDown?: boolean;    // for 'step'
+}
+
+export interface PenWalkRepeatMatch {
+  ops: PenWalkOp[];
+  segsPerIter: number;
+  endsPenDown: boolean;
+}
+
+// Match a pure synchronous repeat loop whose body only turns by constant offsets
+// (net delta == 0 mod 360), steps by loop-invariant distances, and toggles pen
+// down/up (e.g. scanline rectangle fill loops like proc_填充战斗框).
+export function matchPenWalkRepeat(
+  loopBlocks: any[],
+  willYield: boolean,
+  plan: TargetLiftPlan,
+): PenWalkRepeatMatch | null {
+  if (!plan.enabled || willYield || !loopBlocks.length) return null;
+  let penDown = false;
+  let sawPenDown = false;
+  let netDelta = 0;
+  let segsPerIter = 0;
+  let steppedSinceDown = true;
+  const ops: PenWalkOp[] = [];
+  for (const b of loopBlocks) {
+    const op = b.opcode;
+    if (op === 'pen.down') {
+      penDown = true;
+      sawPenDown = true;
+      steppedSinceDown = false;
+      continue;
+    }
+    if (op === 'pen.up') {
+      if (penDown && !steppedSinceDown) return null;
+      penDown = false;
+      continue;
+    }
+    if (op === 'motion.setDirection') {
+      const d = b.inputs?.direction;
+      if (!d || (d.opcode !== 'op.add' && d.opcode !== 'op.subtract')) return null;
+      const unwrapNum = (n: any) => n?.opcode === 'cast.toNumber' ? n.inputs?.target : n;
+      const l = unwrapNum(d.inputs?.left);
+      const r = unwrapNum(d.inputs?.right);
+      let delta: number | null = null;
+      if (l?.opcode === 'motion.direction' && r?.opcode === 'constant' && typeof r.inputs?.value === 'number' && Number.isFinite(r.inputs.value)) {
+        delta = d.opcode === 'op.add' ? r.inputs.value : -r.inputs.value;
+      } else if (d.opcode === 'op.add' && r?.opcode === 'motion.direction' && l?.opcode === 'constant' && typeof l.inputs?.value === 'number' && Number.isFinite(l.inputs.value)) {
+        delta = l.inputs.value;
+      }
+      if (delta === null) return null;
+      netDelta += delta;
+      ops.push({ kind: 'turn', delta });
+      continue;
+    }
+    if (op === 'motion.step') {
+      const dist = b.inputs?.steps;
+      if (!dist || exprReadsPosOrDir(dist) || hasOpcode(dist, o => o === 'procedures.call' || o === 'op.random')) return null;
+      if (penDown) {
+        segsPerIter++;
+        steppedSinceDown = true;
+      }
+      ops.push({ kind: 'step', distExpr: dist, penDown });
+      continue;
+    }
+    return null;
+  }
+  if (!sawPenDown || segsPerIter === 0 || penDown) return null;
+  if (Math.abs(netDelta % 360) > 1e-9) return null;
+  return { ops, segsPerIter, endsPenDown: penDown };
+}
+
+export interface PosStrokeRepeatMatch {
+  posCall: any;
+  posInfo: PositionerInfo;
+  penCond: any | null;        // null = always draw
+  drawWhenTrue: boolean;      // true: if cond -> pen.down; false: if cond -> pass else -> pen.down
+  stepExpr: any;
+  trailingBlocks: any[];
+}
+
+// Match a synchronous repeat loop whose body positions with a non-stamping
+// positioner procedure, optionally conditionally puts the pen down, steps once,
+// lifts the pen, and updates plain variables (e.g. HP-bar scanline loops).
+export function matchPosStrokeRepeat(
+  blocks: any[],
+  repeatIndex: number,
+  loopBlocks: any[],
+  willYield: boolean,
+  plan: TargetLiftPlan,
+  ownerVariant: string | null,
+  continuations: ContinuationFrame[] = [],
+): PosStrokeRepeatMatch | null {
+  if (!plan.enabled || willYield || loopBlocks.length < 4) return null;
+  const b0 = loopBlocks[0];
+  if (b0.opcode !== 'procedures.call') return null;
+  const posInfo = plan.positioners.get(b0.inputs.variant);
+  if (!posInfo) return null;
+  const stampArg = b0.inputs.arguments[posInfo.stampParamIndex];
+  if (!isConstNotEqual(stampArg, posInfo.stampRequiredValue)) return null;
+  if (b0.inputs.arguments.some(arg => exprReadsVisualState(arg) || hasOpcode(arg, op => op === 'procedures.call'))) return null;
+
+  const b1 = loopBlocks[1];
+  let penCond: any | null = null;
+  let drawWhenTrue = true;
+  if (b1.opcode === 'pen.down') {
+    penCond = null;
+    drawWhenTrue = true;
+  } else if (b1.opcode === 'control.if') {
+    const wt = b1.inputs.whenTrue?.blocks || [];
+    const wf = b1.inputs.whenFalse?.blocks || [];
+    if (hasOpcode(b1.inputs.condition, op => op === 'procedures.call' || op.startsWith('pen.') || op.startsWith('sensing.')) ||
+        exprReadsVisualState(b1.inputs.condition)) return null;
+    if (wt.length === 1 && wt[0].opcode === 'pen.down' && wf.length === 0) {
+      penCond = b1.inputs.condition;
+      drawWhenTrue = true;
+    } else if (wt.length === 0 && wf.length === 1 && wf[0].opcode === 'pen.down') {
+      penCond = b1.inputs.condition;
+      drawWhenTrue = false;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+
+  const b2 = loopBlocks[2];
+  if (b2.opcode !== 'motion.step') return null;
+  if (exprReadsPosOrDir(b2.inputs.steps) || hasOpcode(b2.inputs.steps, op => op === 'procedures.call' || op === 'op.random')) return null;
+
+  const b3 = loopBlocks[3];
+  if (b3.opcode !== 'pen.up') return null;
+
+  const trailingBlocks = loopBlocks.slice(4);
+  for (const tb of trailingBlocks) {
+    if (tb.opcode !== 'var.set' && tb.opcode !== 'var.change') return null;
+    if (exprReadsVisualState(tb.inputs) || hasOpcode(tb.inputs, op => op === 'procedures.call')) return null;
+  }
+
+  // Visual state (costume/size) must be dead after the repeat loop.
+  if (!visualStateDeadAfter(blocks, repeatIndex + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations)) {
+    return null;
+  }
+
+  plan.usedPosVariants.add(posInfo.variant);
+  plan.usedPosDirVariants.add(posInfo.variant);
+  return {
+    posCall: b0,
+    posInfo,
+    penCond,
+    drawWhenTrue,
+    stepExpr: b2.inputs.steps,
+    trailingBlocks,
+  };
 }
 
 export interface TrigCacheSpec {

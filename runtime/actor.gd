@@ -346,6 +346,8 @@ func turn_to(angle: float) -> void:
 func switch_costume(value: Variant, known_index := -1) -> void:
 	if outfits.is_empty():
 		return
+	if value is String and costume >= 0 and costume < outfits.size() and outfits[costume][4] == value:
+		return
 	if not (value is int or value is float):
 		var label: String = value if value is String else text_of(value)
 		# The editor may have reordered the generated costume library.

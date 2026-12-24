@@ -107,13 +107,26 @@ func draw_segments(actor, segments: PackedVector2Array) -> void:
 				all_aligned = false
 				break
 			i += 2
+		var stage_pts := PackedVector2Array()
 		if all_aligned:
-			var stage_pts := PackedVector2Array()
 			stage_pts.resize(n)
 			for k in n:
 				stage_pts[k] = Vector2(segments[k].x, -segments[k].y)
-			pen.draw_segments(stage_pts, pen_diameter, pen_ink)
-			return
+		else:
+			var k := 0
+			while k + 1 < n:
+				var a := segments[k]
+				var b := segments[k + 1]
+				var p0 := Vector2(a.x, -a.y)
+				var p1 := Vector2(b.x, -b.y)
+				if a.x != b.x and a.y != b.y:
+					stage_pts.append(p0)
+					stage_pts.append(p0)
+				stage_pts.append(p0)
+				stage_pts.append(p1)
+				k += 2
+		pen.draw_segments(stage_pts, pen_diameter, pen_ink)
+		return
 	var j := 0
 	while j + 1 < n:
 		var p0 := Vector2(segments[j].x, -segments[j].y)
