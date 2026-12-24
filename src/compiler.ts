@@ -9,6 +9,7 @@ import { normalizeWav, soundContainer, decodeAudioContainer } from './audio.ts';
 import { resolveProfile } from './profiles.ts';
 import { load, lower } from './frontend.ts';
 import {assetResource} from './assets.ts';
+import {sparseTexture} from './sparse-textures.ts';
 import { broadcastCatalog, signalBus, inputCatalog, inputSettings } from './events.ts';
 import { resolveNames } from './names.ts';
 import { stateTypes } from './analysis.ts';
@@ -68,9 +69,16 @@ async function emit(source, options: Record<string, any> = {}) {
     return Object.values(node).some(v => usesOpcode(v, pred));
   }
   const hasActorFiles = ['costume_view.gd', 'pen_emitter.gd', 'audio_emitter.gd', 'speech_bubble.gd', 'collision_sensor.gd'];
+  // Trim rides on the page table: only the alpha bounding box is packed and the
+  // texture keeps its logical size for collision and bounds. Hoisted out of the
+  // actor loop because it only depends on the compiler options.
+  const packAlpha = options.trimTextures > 1 ? options.trimTextures : options.sparseTextures ? 1 : 0;
   for (const [i, t] of targets.entries()) {
     const stem = names('actor_', t.name);
     const actorDir = `actors/${stem}`;
+    // Stamps consume raw texture RIDs. They must retain ordinary textures.
+    const canPack = packAlpha > 0 && readability.nativeAssetResources &&
+      !t.stage && !usesOpcode(t, op => op.startsWith('pen.'));
     const costumes = [];
     for (const [j, c] of t.costumes.entries()) {
       const ext = c.dataFormat.toLowerCase();
@@ -84,8 +92,10 @@ async function emit(source, options: Record<string, any> = {}) {
         continue;
       }
       const file = `${actorDir}/assets/${j}.${ext}`;
-      files.set(file, await entry.async('nodebuffer'));
-      costumes.push({ ...c, file });
+      const bytes=await entry.async('nodebuffer');
+      files.set(file, bytes);
+      const sparse = canPack && ext === 'png' ? sparseTexture(bytes, packAlpha) : null;
+      costumes.push({ ...c, file, sparse });
     }
     if (!Number.isInteger(t.currentCostume) || !t.costumes[t.currentCostume])
       ir.errors.push({ target: t.name, opcode: 'costume', reason: 'Invalid initial costume' });
@@ -208,6 +218,7 @@ async function emit(source, options: Record<string, any> = {}) {
   }
   const cfg=ir.config || {width:480,height:360,framerate:30,hq:false,fencing:true,miscLimits:true};
   files.set('project.godot', files.get('project.godot').toString()
+    .replace('[display]',options.vsync === false ? '[display]\nwindow/vsync/vsync_mode=0' : '[display]')
     .replace('window/size/viewport_width=480','window/size/viewport_width='+cfg.width)
     .replace('window/size/viewport_height=360','window/size/viewport_height='+cfg.height)
     .replace('common/physics_ticks_per_second=30','common/physics_ticks_per_second='+cfg.framerate));
@@ -223,6 +234,9 @@ async function emit(source, options: Record<string, any> = {}) {
     files.set('compat/main.gd',files.get('compat/main.gd').toString().replace('const INPUT_ACTIONS := {}','const INPUT_ACTIONS := '+JSON.stringify(Object.fromEntries([...inputs].map(([key,row])=>[key,row.action])))));
   }
   if (collisionPen) files.set('compat/main.gd',files.get('compat/main.gd').toString().replace('var collision_pen_pixels := false','var collision_pen_pixels := true'));
+  if (collisionPen && usesOpcode(ir.targets, op => op.startsWith('pen.'))) {
+    files.set('project.godot', files.get('project.godot') + '\n[tw2gd]\nlimit_catch_up=true\n');
+  }
   files.set('compat/main.gd', files.get('compat/main.gd').toString().replace('const MONITOR_DEFS := "[]"', 'const MONITOR_DEFS := ' + JSON.stringify(JSON.stringify(ir.monitors || []))));
   if (options.probe) {
     const observer = await fs.readFile(path.join(__dirname, '../src/lab/observer.gd'), 'utf8');

@@ -11,6 +11,31 @@ var effects := {"color": 0.0, "fisheye": 0.0, "whirl": 0.0, "pixelate": 0.0, "mo
 var outfit_is_svg := false
 var _cached_costume_index := -1
 var _cached_texture: Texture2D
+var _sparse_size := Vector2i.ZERO
+var _trim_rect := Vector4i(0, 0, 0, 0)
+static var _axes := {}
+
+static func _axis(length: int, vertical: bool) -> Texture2D:
+	var key := -length if vertical else length
+	if not _axes.has(key):
+		var data := PackedByteArray()
+		data.resize(length * 2)
+		for i in length:
+			data.encode_u16(i * 2, i)
+		var axis := Image.create_from_data(1 if vertical else length, length if vertical else 1, false, Image.FORMAT_RG8, data)
+		_axes[key] = ImageTexture.create_from_image(axis)
+	return _axes[key]
+
+func _set_sheet_parameters() -> void:
+	material.set_shader_parameter("sparse_size", _sparse_size)
+	material.set_shader_parameter("trim_rect", _trim_rect)
+	if _sparse_size != Vector2i.ZERO:
+		material.set_shader_parameter("sparse_x", _axis(_sparse_size.x, false))
+		material.set_shader_parameter("sparse_y", _axis(_sparse_size.y, true))
+		var rows := 0
+		if texture != null and texture.has_meta(&"page_rows"):
+			rows = int(texture.get_meta(&"page_rows"))
+		material.set_shader_parameter("page_rows", rows)
 
 static func shared_brightness_material() -> ShaderMaterial:
 	if not _brightness_material:
@@ -42,6 +67,12 @@ func apply_costume(actor, outfit: Array, costume_index: int) -> void:
 	texture = _cached_texture
 	if texture == null:
 		return
+	var sparse := Vector2i(texture.get_size()) if texture.has_meta(&"sparse_sheet") else Vector2i.ZERO
+	var trim: Vector4i = texture.get_meta(&"trim_rect") if texture.has_meta(&"trim_rect") else Vector4i(0, 0, 0, 0)
+	if sparse != _sparse_size or trim != _trim_rect:
+		_sparse_size = sparse
+		_trim_rect = trim
+		_sync_material(actor, "", false)
 	offset = texture.get_size() * 0.5 - Vector2(outfit[1], outfit[2])
 	if flip_h:
 		offset.x *= -1
@@ -59,11 +90,16 @@ func set_effect(actor, effect: String, value: float, relative := false) -> void:
 	if next_val == effects[effect]:
 		return
 	effects[effect] = next_val
+	_sync_material(actor, effect, true)
+	if actor.visible and actor.clock:
+		actor.clock.mark_redraw()
+
+func _sync_material(actor, effect: String, refresh: bool) -> void:
 	var ghost_alpha := 1.0 - clampf(effects.ghost, 0.0, 100.0) / 100.0
-	if ghost_alpha <= 0.0:
+	if ghost_alpha <= 0.0 and _sparse_size == Vector2i.ZERO:
 		material = null
 		self_modulate = Color(1.0, 1.0, 1.0, 0.0)
-	elif has_hue_or_warp_effect(effects):
+	elif has_hue_or_warp_effect(effects) or _sparse_size != Vector2i.ZERO:
 		self_modulate = Color.WHITE
 		var shared := shared_brightness_material()
 		if not material or material == shared:
@@ -72,7 +108,12 @@ func set_effect(actor, effect: String, value: float, relative := false) -> void:
 			material = shader_material
 			for eff_key in effects:
 				material.set_shader_parameter("hue_shift" if eff_key == "color" else eff_key, effects[eff_key])
-			actor.refresh()
+			_set_sheet_parameters()
+			if refresh: actor.refresh()
+		elif effect.is_empty():
+			_set_sheet_parameters()
+			for key in effects:
+				material.set_shader_parameter("hue_shift" if key == "color" else key, effects[key])
 		else:
 			material.set_shader_parameter("hue_shift" if effect == "color" else effect, effects[effect])
 	elif effects.brightness == -100.0:
@@ -84,13 +125,10 @@ func set_effect(actor, effect: String, value: float, relative := false) -> void:
 	else:
 		material = null
 		self_modulate = Color(1.0, 1.0, 1.0, ghost_alpha)
-	if actor.visible and actor.clock:
-		actor.clock.mark_redraw()
 
 func clear_effects(actor) -> void:
 	for effect in effects:
 		effects[effect] = 0.0
-	material = null
-	self_modulate = Color.WHITE
+	_sync_material(actor, "", false)
 	if actor.visible and actor.clock:
 		actor.clock.mark_redraw()

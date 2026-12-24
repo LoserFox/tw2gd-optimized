@@ -2,7 +2,7 @@
 
 将 Scratch 3 的 `.sb3` 工程通过 **TurboWarp IR** 编译成可编辑的 Godot 4 场景和 GDScript。当前为原生积木子集的实验实现。生成后的工程可以脱离 Node.js 和 Scratch VM 运行。
 
-[设计愿景、模块职责和分阶段验收标准](docs/architecture.md) · [自动调优实验](#自动调优实验)
+[设计愿景、模块职责和分阶段验收标准](docs/architecture.md) · [优化路线图：语义提升与 PGO v2](docs/optimization-roadmap.md) · [自动调优实验](#自动调优实验)
 
 ## 快速运行
 
@@ -21,6 +21,10 @@ godot --path build/demo
 node src/cli.js my-project.sb3 build/my-project --ir
 # 可选：只把符合静态约束的数值热点编译成 C#
 node src/cli.js my-project.sb3 build/my-hybrid --csharp-hotspots
+# 可选：把大而稀疏的 PNG 造型改成分块页表，降低显存占用
+node src/cli.js my-project.sb3 build/my-sparse --sparse-textures
+# 可选：只打包 PNG 造型的 alpha 包围盒（默认阈值 2，可写 --trim-textures=ALPHA）
+node src/cli.js my-project.sb3 build/my-trim --trim-textures
 ```
 
 输出目录必须是新目录，防止覆盖手工修改。每个角色对应一个 Sprite2D 和一份脚本。舞台为第一个子节点，舞台变量由其他角色通过 `stage` 引用。造型放在 `art/` 下。

@@ -5,6 +5,7 @@ extends Resource
 @export var costume_names: PackedStringArray
 @export var texture_paths: PackedStringArray
 @export var textures: Array[Texture2D]
+@export_storage var sparse_pages: Dictionary = {}
 @export var center_x: PackedFloat64Array
 @export var center_y: PackedFloat64Array
 @export var bitmap_resolution: PackedFloat64Array
@@ -40,11 +41,31 @@ static func exact_unedited(value: float, index: int, mirror: PackedFloat64Array,
 	return value
 
 func _touch(order: Array[int], cache: Dictionary, index: int, limit: int) -> void:
+	if not order.is_empty() and order.back() == index:
+		return
 	order.erase(index)
 	order.append(index)
 	while order.size() > limit:
 		var oldest: int = order.pop_front()
 		cache.erase(oldest)
+
+func _load_pages(index: int) -> Texture2D:
+	var entry: Array = sparse_pages[index]
+	if entry.size() != 10 or entry[0] != texture_paths[index]:
+		return null
+	var height := int(entry[3])
+	if height <= 0 or height > 1280:
+		return null
+	var bytes := Marshalls.base64_to_raw(entry[4]).decompress(256 * height * 4, FileAccess.COMPRESSION_DEFLATE)
+	if bytes.size() != 256 * height * 4:
+		return null
+	var sheet := Image.create_from_data(256, height, false, Image.FORMAT_RGBA8, bytes)
+	var tex := ImageTexture.create_from_image(sheet)
+	tex.set_size_override(Vector2i(entry[1], entry[2]))
+	tex.set_meta(&"sparse_sheet", sheet)
+	tex.set_meta(&"trim_rect", Vector4i(entry[5], entry[6], entry[7], entry[8]))
+	tex.set_meta(&"page_rows", int(entry[9]))
+	return tex
 
 func load_texture(index: int) -> Texture2D:
 	if index < 0 or index >= costume_names.size():
@@ -55,7 +76,9 @@ func load_texture(index: int) -> Texture2D:
 		_touch(_texture_order, _texture_cache, index, MAX_TEXTURE_CACHE)
 		return _texture_cache[index]
 	if index < texture_paths.size() and not texture_paths[index].is_empty():
-		var loaded := ResourceLoader.load(texture_paths[index]) as Texture2D
+		var loaded: Texture2D = _load_pages(index) if sparse_pages.has(index) else null
+		if loaded == null:
+			loaded = ResourceLoader.load(texture_paths[index]) as Texture2D
 		if loaded != null:
 			_texture_cache[index] = loaded
 			_touch(_texture_order, _texture_cache, index, MAX_TEXTURE_CACHE)

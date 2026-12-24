@@ -14,8 +14,8 @@ const CollisionSensor = preload("res://compat/components/collision_sensor.gd")
 
 @export var scratch_assets: Resource
 
-var sprite: Sprite2D
-var pen_comp: Node
+var sprite: CostumeView
+var pen_comp: PenEmitter
 var audio_comp: Node
 var speech_comp: Node2D
 var collision_comp: Node
@@ -34,9 +34,9 @@ func _ready() -> void:
 
 func _bind_components() -> void:
 	if sprite == null:
-		sprite = get_node_or_null("Sprite") as Sprite2D
+		sprite = get_node_or_null("Sprite") as CostumeView
 	if pen_comp == null:
-		pen_comp = get_node_or_null("Pen")
+		pen_comp = get_node_or_null("Pen") as PenEmitter
 	if audio_comp == null:
 		audio_comp = get_node_or_null("Audio")
 	if speech_comp == null:
@@ -44,18 +44,18 @@ func _bind_components() -> void:
 	if collision_comp == null:
 		collision_comp = get_node_or_null("Collision")
 
-func _ensure_sprite() -> Sprite2D:
+func _ensure_sprite() -> CostumeView:
 	if sprite == null:
-		sprite = get_node_or_null("Sprite") as Sprite2D
+		sprite = get_node_or_null("Sprite") as CostumeView
 	if sprite == null:
 		sprite = CostumeView.new()
 		sprite.name = "Sprite"
 		add_child(sprite)
 	return sprite
 
-func _ensure_pen() -> Node:
+func _ensure_pen() -> PenEmitter:
 	if pen_comp == null:
-		pen_comp = get_node_or_null("Pen")
+		pen_comp = get_node_or_null("Pen") as PenEmitter
 	if pen_comp == null:
 		pen_comp = PenEmitter.new()
 		pen_comp.name = "Pen"
@@ -169,12 +169,31 @@ func collision_image() -> Image:
 		collision_image_order.erase(key)
 		collision_image_order.append(key)
 		return collision_images[key]
-	var img := tex.get_image()
+	var img := _expand_sheet(tex) if tex.has_meta(&"sparse_sheet") else tex.get_image()
 	collision_images[key] = img
 	collision_image_order.append(key)
 	while collision_image_order.size() > MAX_COLLISION_IMAGES:
 		collision_images.erase(collision_image_order.pop_front())
 	return img
+
+# The bitmap oracle expects logical pixel coordinates, even at alpha 1/255.
+# Expand only if a CPU query actually needs this costume.
+static func _expand_sheet(tex: Texture2D) -> Image:
+	var sheet: Image = tex.get_meta(&"sparse_sheet")
+	var size := Vector2i(tex.get_size())
+	var box: Vector4i = tex.get_meta(&"trim_rect") if tex.has_meta(&"trim_rect") else Vector4i(0, 0, size.x, size.y)
+	var rows := int(tex.get_meta(&"page_rows")) if tex.has_meta(&"page_rows") else (size.y + 31) >> 5
+	var full := Image.create_empty(size.x, size.y, false, Image.FORMAT_RGBA8)
+	full.fill(Color.TRANSPARENT)
+	for y in ((box.w + 31) >> 5):
+		for x in ((box.z + 31) >> 5):
+			var slot := sheet.get_pixel(x, y).a8 - 1
+			if slot < 0: continue
+			var dst := Vector2i(box.x, box.y) + Vector2i(x, y) * 32
+			var src := Vector2i((slot & 7) * 32, rows + (slot >> 3) * 32)
+			var extent := Vector2i(mini(32, box.z - x * 32), mini(32, box.w - y * 32))
+			full.blit_rect(sheet, Rect2i(src, extent), dst)
+	return full
 
 func costume_texture(index: int) -> Texture2D:
 	if index < 0 or index >= outfits.size():
@@ -242,7 +261,23 @@ var style: String:
 	set(value):
 		style = value
 		if _setup_complete and visible: clock.mark_redraw()
-var outfits: Array = []
+var _costume_indices := {}
+var outfits: Array = []:
+	set(value):
+		outfits = value
+		_costume_indices.clear()
+		if sprite:
+			sprite.invalidate_cache()
+
+# Costume metadata is shared by clones. Never load a texture just to find its name.
+func _costume_index(label: String) -> int:
+	if _costume_indices.is_empty():
+		for i in outfits.size():
+			var key: String = outfits[i][4]
+			if not _costume_indices.has(key):
+				_costume_indices[key] = i
+	return _costume_indices.get(label, -1)
+
 var costume: int:
 	set(value):
 		costume = value
@@ -290,19 +325,23 @@ func turn_to(angle: float) -> void:
 	if is_finite(angle):
 		heading = fposmod(angle + 179.0, 360.0) - 179.0
 
-func switch_costume(value: Variant) -> void:
+func switch_costume(value: Variant, known_index := -1) -> void:
 	if outfits.is_empty():
 		return
 	if not (value is int or value is float):
-		var label := text_of(value)
-		for i in outfits.size():
-			if outfits[i][4] == label:
-				costume = i
-				return
+		var label: String = value if value is String else text_of(value)
+		# The editor may have reordered the generated costume library.
+		if known_index >= 0 and known_index < outfits.size() and outfits[known_index][4] == label:
+			costume = known_index
+			return
+		var named := _costume_index(label)
+		if named >= 0:
+			costume = named
+			return
 		if value == "next costume" or value == "previous costume":
 			costume = posmod(costume + (1 if value == "next costume" else -1), outfits.size())
 			return
-		if is_nan(raw_number(value)) or (value is String and value.strip_edges().is_empty()):
+		if (value is String and value.strip_edges().is_empty()) or is_nan(raw_number(value)):
 			return
 	var index := scratch_round(raw_number(value) - 1)
 	if not is_finite(index):
@@ -344,7 +383,11 @@ func set_sprite_size(value: float) -> void:
 	if self == stage: return
 	if clock.renderer_semantics and not outfits.is_empty():
 		var outfit: Array = outfits[costume]
-		var tex: Texture2D = costume_texture(costume)
+		# Use the same resolved texture as apply_costume while this costume
+		# is active. Unrendered costume changes must resolve the new size.
+		var tex: Texture2D = sprite._cached_texture if sprite and sprite._cached_costume_index == costume else null
+		if tex == null:
+			tex = costume_texture(costume)
 		if tex == null:
 			size_percent = value
 			return
@@ -487,6 +530,9 @@ func list_delete(items: Array, index: Variant) -> void:
 		items.remove_at(i)
 
 func list_replace(items: Array, index: Variant, value: Variant) -> void:
+	if index is float and index >= 1.0 and index < float(items.size()) + 1.0:
+		items[floori(index) - 1] = value
+		return
 	var i := list_index(items, index)
 	if i >= 0:
 		items[i] = value

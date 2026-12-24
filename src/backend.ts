@@ -57,9 +57,37 @@ function bindings(target, aliases) {
   return new Map(target.vars.map((v) => [v.id, aliases?.variables.get(v.id) || name(v.type === 'list' ? 'list_' : 'v_', v.name)]));
 }
 
+// Only a literal assignment may intervene between samples. Preserve key reads
+// and short circuiting in the original if statements, including their order.
+function colorTest(block) {
+  if (block.opcode !== 'control.if' || block.yields) return null;
+  const {condition, whenTrue, whenFalse} = block.inputs;
+  const [write] = whenTrue.blocks;
+  if (whenFalse.blocks.length || whenTrue.blocks.length !== 1 ||
+      write.opcode !== 'var.set' || write.inputs.variable.isCloud ||
+      write.inputs.value.opcode !== 'constant') return null;
+  function keysOnly(node): boolean {
+    const a = node.inputs;
+    switch (node.opcode) {
+      case 'keyboard.pressed': return a.key.opcode === 'constant';
+      case 'op.not': return keysOnly(a.operand);
+      case 'op.and': case 'op.or': return keysOnly(a.left) && keysOnly(a.right);
+      default: return false;
+    }
+  }
+  const test = condition.opcode === 'op.and' && keysOnly(condition.inputs.right)
+    ? condition.inputs.left : condition;
+  return test.opcode === 'sensing.touchingColor' && test.inputs.color.opcode === 'constant' ? test : null;
+}
+
 function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<any, any> = new Map(), scheduled = false, readability: Record<string, any> = {}, metadata: Record<string, any> = {}, types: any = null, aliases: any = null, operators: Record<string, any> = {mode:'off',proven:new Set()}, broadcasts: any = null, inputs: any = null) {
   const lines = ['extends "res://compat/actor.gd"', ''];
   const name = symbols();
+  const costumeIndices = new Map<string, number>();
+  t.costumes.forEach((c, i) => {
+    if (!costumeIndices.has(c.name)) costumeIndices.set(c.name, i);
+  });
+  const colorReads = new WeakMap<object, string>();
   const operatorMap=operators.enabled?operatorSites(t):null;
   if(operatorMap){metadata.operatorSites=operatorMap.sites;for(const row of operatorMap.sites)row.file=metadata.file;}
   const free = readability.contextFreeProcedures ? contextFreeProcedures(t) : new Set();
@@ -91,6 +119,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     return (global ? 'stage.' : '') + ident;
   }
   let exprEmit;
+  let reuseCache = new Map<string, {name:string, deps:Set<string>, arg:boolean}>();
+  let reuseCounts = new Map<string, number>();
+  let reuseActive = false;
+  let loopTemps = new Map<string, string>();
   const finish = () => owner.variant && !commands.has(owner.variant) ? 'return ""' : 'return';
   function containsReporter(node) {
     if (!node || typeof node !== 'object') return false;
@@ -102,6 +134,146 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     const temp = name('value_', 'tmp');
     exprEmit(`var ${temp}: Variant = ${value}`);
     return temp;
+  }
+  // Pure numeric expressions can be evaluated once and reused inside a run of
+  // plain variable assignments. Anything that may run other scripts, yield or
+  // touch a list invalidates the cache. Arguments are treated as mutable too.
+  const pureOps = new Set(['op.add','op.subtract','op.multiply','op.divide','op.mod','op.round',
+    'op.mathop','op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.ln','op.log',
+    'op.e^','op.10^','op.sqrt','op.abs','op.floor','op.ceiling','cast.toNumber']);
+  const costlyOps = new Set(['op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.ln',
+    'op.log','op.e^','op.10^','op.sqrt','op.mathop']);
+  const midOps = new Set(['op.divide','op.mod']);
+  function pureInfo(node, deps = new Set<string>(), state = {arg:false, global:false, lists:new Set<string>()}) {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
+    const op = node.opcode;
+    if (op === 'constant') {
+      if (typeof node.inputs?.value !== 'number') return null;
+      return {weight: 0};
+    }
+    if (op === 'var.get') {
+      const v = node.inputs?.variable;
+      if (!v || v.type === 'list' || v.isCloud) return null;
+      deps.add(String(v.id));
+      if (v.scope === 'stage') state.global = true;
+      return {weight: 0};
+    }
+    if (op === 'procedures.argument') { state.arg = true; return {weight: 0}; }
+    if (op.startsWith('list.')) {
+      const v = node.inputs?.list;
+      if (!v || v.isCloud ||
+          !['list.get','list.length','list.indexOf','list.contains','list.contents'].includes(op)) return null;
+      state.lists.add(String(v.id));
+      let weight = 1;
+      for (const [key, value] of Object.entries(node.inputs || {})) {
+        if (key === 'list') continue;
+        const child = pureInfo(value, deps, state);
+        if (!child) return null;
+        weight += child.weight;
+      }
+      return {weight};
+    }
+    if (!pureOps.has(op)) return null;
+    let weight = op === 'cast.toNumber' ? 0 : costlyOps.has(op) ? 3 : midOps.has(op) ? 2 : 1;
+    for (const value of Object.values(node.inputs || {})) {
+      const child = pureInfo(value, deps, state);
+      if (!child) return null;
+      weight += child.weight;
+    }
+    return {weight};
+  }
+  function pureInfoOf(node) {
+    const deps = new Set<string>(), state = {arg:false, global:false, lists:new Set<string>()};
+    const info = pureInfo(node, deps, state);
+    return info && {...info, key: canonical(node), deps, lists: state.lists, arg: state.arg, global: state.global};
+  }
+  // Type bitmasks and block metadata differ per use even when the arithmetic
+  // is identical, so key only on the operation tree itself.
+  function canonical(node) {
+    if (node.opcode === 'constant') return 'c:' + JSON.stringify(node.inputs.value);
+    if (node.opcode === 'var.get') return 'v:' + node.inputs.variable.id;
+    if (node.opcode === 'procedures.argument') return 'a:' + node.inputs.index;
+    const parts = Object.keys(node.inputs).sort().map(key => {
+      const value = node.inputs[key];
+      return key + '=' + (value && typeof value === 'object' && value.opcode ? canonical(value) : JSON.stringify(value));
+    });
+    return node.opcode + '(' + parts.join(',') + ')';
+  }
+  function countPure(blocks, counts = new Map<string, number>()) {
+    function walk(value) {
+      if (!value || typeof value !== 'object') return;
+      if (Array.isArray(value)) { for (const child of value) walk(child); return; }
+      if (value.opcode) {
+        const info = pureInfoOf(value);
+        if (info) counts.set(info.key, (counts.get(info.key) || 0) + 1);
+      }
+      for (const [key, child] of Object.entries(value))
+        if (key !== 'blocks' && key !== 'variable') walk(child);
+    }
+    for (const block of blocks || []) walk(block.inputs);
+    return counts;
+  }
+  // Loop-invariant expressions may move before the loop only when nothing in
+  // the body can change their inputs. Calls, list writes and yields can run
+  // other scripts, so those cases may only hoist non-global, non-argument math.
+  function loopEffects(blocks, effects = {written:new Set<string>(), listsWritten:new Set<string>(), unsafe:false, unknown:false}) {
+    for (const block of blocks || []) {
+      const op = block.opcode;
+      if (op === 'var.set' || op === 'var.change') {
+        const v = block.inputs.variable;
+        if (v) {
+          effects.written.add(String(v.id));
+          if (!t.vars.some(own => String(own.id) === String(v.id))) effects.unknown = true;
+        }
+      } else if (op && op.startsWith('list.')) {
+        const v = block.inputs.list;
+        if (v) effects.listsWritten.add(String(v.id));
+      } else if (op && !op.startsWith('motion.') && !op.startsWith('looks.') &&
+                 !op.startsWith('pen.') && op !== 'control.if' &&
+                 op !== 'control.repeat' && op !== 'control.while' && op !== 'control.for') {
+        effects.unsafe = true;
+      }
+      if (op === 'control.if') {
+        loopEffects(block.inputs.whenTrue?.blocks, effects);
+        loopEffects(block.inputs.whenFalse?.blocks, effects);
+      } else if (op === 'control.repeat' || op === 'control.while' || op === 'control.for') {
+        loopEffects(block.inputs.do?.blocks, effects);
+      }
+      if (block.yields) effects.unsafe = true;
+    }
+    return effects;
+  }
+  function hoistLoopInvariants(blocks, yields) {
+    const effects = loopEffects(blocks);
+    const found = new Map<string, any>();
+    function walk(value) {
+      if (!value || typeof value !== 'object') return;
+      if (Array.isArray(value)) { for (const child of value) walk(child); return; }
+      if (value.opcode) {
+        const info = pureInfoOf(value);
+        // A number() wrapper is cheap; hoist the value it wraps instead so the
+        // same temp serves both numeric call arguments and raw arithmetic.
+        if (value.opcode !== 'cast.toNumber' && info && info.weight >= 2 && !found.has(info.key))
+          found.set(info.key, {node:value, info});
+      }
+      for (const [key, child] of Object.entries(value))
+        if (key !== 'blocks' && key !== 'variable') walk(child);
+    }
+    for (const block of blocks || []) walk(block.inputs);
+    const result = [];
+    const kept = [];
+    // A nested expression is already computed by the larger hoist that
+    // contains it, so emitting both would only add redundant locals.
+    for (const [key, {node, info}] of [...found].sort((a, b) => b[0].length - a[0].length)) {
+      if ([...info.deps].some(id => effects.written.has(id))) continue;
+      if ([...info.lists].some(id => effects.listsWritten.has(id))) continue;
+      const mayRunOthers = yields || effects.unsafe;
+      if (mayRunOthers && (info.global || info.lists.size || effects.unknown)) continue;
+      if (kept.some(parent => parent.includes(key))) continue;
+      kept.push(key);
+      result.push({key, node, info});
+    }
+    return result;
   }
   function procCall(a, asInput) {
     const p = procs.get(a.variant);
@@ -125,7 +297,74 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     }
     return call;
   }
+  // A rotation often uses the same sine, cosine and offsets in both axes.
+  // Hoist only within a single atomic move. No lists, RNG, timers, reporters,
+  // short circuits or probe sites are allowed in this region.
+  let coordinateTemps: WeakMap<object, string> | undefined;
+  function emitPosition(x, y, emit) {
+      // The move-scoped hoist below already covers repeated math inside one
+      // position; keep the block-level reuse cache out of this statement.
+      const reuseWasActive = reuseActive;
+      reuseActive = false;
+    const groups = new Map<string, any[]>();
+    function collect(n): boolean {
+      switch (n.opcode) {
+        case 'constant': case 'var.get': case 'procedures.argument': return true;
+        case 'cast.toNumber': return collect(n.inputs.target);
+        case 'op.sin': case 'op.cos':
+        case 'op.add': case 'op.subtract': case 'op.multiply':
+          if (!Object.values(n.inputs).every(collect)) return false;
+          break;
+        default: return false;
+      }
+      const key = JSON.stringify(n);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(n);
+      return true;
+    }
+    if (!probe && operators.mode !== 'probe' && operators.functionMode !== 'probe' &&
+        collect(x) && collect(y)) {
+      coordinateTemps = new WeakMap();
+      for (const nodes of groups.values()) {
+        if (nodes.length < 2) continue;
+        // Two identical IR trees can have different PGO decisions.
+        const value = expr(nodes[0]);
+        if (!nodes.every(n => expr(n) === value)) continue;
+        // Already materialized (loop hoist, reuse temp or plain variable).
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) {
+          for (const n of nodes) coordinateTemps.set(n, value);
+          continue;
+        }
+        const local = name('move_', nodes[0].opcode.slice(3));
+        emit(`var ${local} = ${value}`);
+        for (const n of nodes) coordinateTemps.set(n, local);
+      }
+    }
+    emit(`set_xy(${expr(x)}, ${expr(y)})`);
+    coordinateTemps = undefined;
+      reuseActive = reuseWasActive;
+  }
   function expr(node) {
+    const local = coordinateTemps?.get(node);
+    if (local) return local;
+    if (loopTemps.size && node && typeof node === 'object' && node.opcode) {
+      const hoisted = loopTemps.get(canonical(node));
+      if (hoisted) return hoisted;
+    }
+    const info = node && typeof node === 'object' ? pureInfoOf(node) : null;
+    if (info && reuseActive && exprEmit) {
+      const hit = reuseCache.get(info.key);
+      if (hit) return hit.name;
+      // A cheap expression shared many times is worth one temp; an expensive
+      // one only needs a second use. Compare the saved work, not just weight.
+      if (info.weight * ((reuseCounts.get(info.key) || 0) - 1) >= 2) {
+        const source = rawExpr(node);
+        const temp = name('reuse_', node.opcode.startsWith('op.') ? node.opcode.slice(3) : 'value');
+        exprEmit(`var ${temp} = ${source}`);
+        reuseCache.set(info.key, {name:temp, deps:info.deps, arg:info.arg});
+        return temp;
+      }
+    }
     if (!containsReporter(node)) return rawExpr(node);
     if (!exprEmit) return error('procedures.call','Reporter in an unsupported event predicate');
     if (node.opcode === 'procedures.call') return procCall(node.inputs,true);
@@ -180,7 +419,9 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       if(id && (comparison || (safe(a.left)&&safe(a.right)))) {
         const operand=x=>expr(!comparison&&cast(x)?x.inputs.target:x);
         if(operators.mode==='probe')return `probe_operator(${quote(id)}, ${quote(operatorNames[op])}, ${operand(a.left)}, ${operand(a.right)})`;
-        if(operators.mode==='guarded') {
+        const accepted = operators.mode === 'trial' && operators.proven.has(id);
+        if (accepted) explainReviewed(id);
+        if(operators.mode==='guarded' || accepted) {
           const numeric=x=>{
             const raw=!comparison&&cast(x)?x.inputs.target:x;
             if(raw.opcode==='constant')return typeof raw.inputs.value==='number'&&!Number.isNaN(raw.inputs.value);
@@ -189,9 +430,18 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             return raw.opcode==='cast.toNumber'||(raw.type&&(raw.type&~InputType.NUMBER)===0);
           };
           if(numeric(a.left)&&numeric(a.right))return `(${operand(a.left)} ${operatorSymbols[op]} ${operand(a.right)})`;
+          if (accepted) {
+            // PGO samples are not a type proof. A later wave can put strings
+            // into a previously numeric list. Never duplicate effectful reads.
+            const left = operand(a.left), right = operand(a.right);
+            const fallback = `scratch_${operatorNames[op]}(${left}, ${right})`;
+            if (comparison && a.left.opcode === 'var.get' && a.right.opcode === 'constant' && numeric(a.right)) {
+              return `((${left} ${operatorSymbols[op]} ${right}) if ${left} is float and not is_nan(${left}) else ${fallback})`;
+            }
+            return fallback;
+          }
           return `native_operator(${quote(operatorNames[op])}, ${operand(a.left)}, ${operand(a.right)})`;
         }
-        if(operators.mode==='trial'&&operators.proven.has(id)){explainReviewed(id);return `(${operand(a.left)} ${operatorSymbols[op]} ${operand(a.right)})`;}
         if(operators.mode==='trial')explainFallback(id,op);
         // Missing, unobserved or differing nodes go through normal emission.
       }
@@ -224,7 +474,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             case 'op.mod':return `fmod(${x}, ${y})`;
             case 'op.length':return `float((${x}).length())`;
             case 'op.letterOf':return `(${y}).substr(int(number(${x})) - 1, 1)`;
-            case 'list.get':return `${x}[floori(number(${y})) - 1]`;
+            case 'list.get':return `list_get(${x}, ${y})`;
             case 'list.indexOf':return `float(${x}.find(${y}) + 1)`;
             case 'list.contains':return `${x}.has(${y})`;
           }
@@ -356,7 +606,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         return error(a.opcode || op);
       case 'cast.toColor': return `Collision.rgb(${expr(a.target)})`;
       case 'sensing.touching': return `Collision.touching_object(self, ${expr(a.object)})`;
-      case 'sensing.touchingColor': return `Collision.touching_color(self, ${expr(a.color)})`;
+      case 'sensing.touchingColor': return colorReads.get(node) ?? `Collision.touching_color(self, ${expr(a.color)})`;
       case 'sensing.colorTouchingColor': return `Collision.touching_color(self, ${expr(a.target)}, ${expr(a.mask)})`;
       case 'sensing.distance':
         return `distance_to_target(${expr(a.target)})`;
@@ -431,23 +681,54 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     const yieldCode = scheduled ? 'await clock.yield_thread(_ctx)' : 'await clock.tick';
     const indent = '    '.repeat(depth);
     const emit = (s) => lines.push(indent + s);
+    const outerCache = reuseCache, outerCounts = reuseCounts, outerActive = reuseActive;
+    reuseCache = new Map();
+    reuseCounts = countPure(blocks);
+    reuseActive = true;
     if (!blocks.length) emit('pass');
-    for (const b of blocks) {
+    let groupedUntil = 0;
+    for (const [index, b] of blocks.entries()) {
       exprEmit = emit;
       current = b.blockId;
       if (readability.sourceMap && current != null) metadata.blocks.push({id:current,owner:owner.variant||owner.id,line:lines.length+1});
       const a = b.inputs;
       switch (b.opcode) {
-        case 'control.if':
+        case 'control.if': {
+          if (index >= groupedUntil && !probe) {
+            const tests = [];
+            for (let i = index; i < blocks.length; i++) {
+              const test = colorTest(blocks[i]);
+              if (!test) break;
+              tests.push(test);
+            }
+            if (tests.length > 1) {
+              const batch = name('hits_', 'colors');
+              emit(`var ${batch} := Collision.touching_colors(self, ${literal(tests.map(test => test.inputs.color.inputs.value))})`);
+              tests.forEach((test, i) => colorReads.set(test, `${batch}[${i}]`));
+              groupedUntil = index + tests.length;
+            }
+          }
           emit(`if ${readability.formatData?statementExpr(expr(a.condition)):expr(a.condition)}:`);
+          const test = colorTest(b);
+          if (test) colorReads.delete(test);
           stack(a.whenTrue.blocks, depth + 1);
           if (a.whenFalse.blocks.length) {
             emit('else:');
             stack(a.whenFalse.blocks, depth + 1);
           }
           break;
+        }
         case 'control.repeat':
         case 'control.while': {
+            const willYield = scheduled ? (!owner.warp || Boolean(a.warpTimer)) : Boolean(b.yields);
+            const hoists = hoistLoopInvariants(a.do.blocks, willYield);
+            const savedTemps = loopTemps;
+            loopTemps = new Map(savedTemps);
+            for (const hoist of hoists) {
+              const temp = name('hoist_', hoist.node.opcode.startsWith('op.') ? hoist.node.opcode.slice(3) : 'value');
+              emit(`var ${temp} = ${expr(hoist.node)}`);
+              loopTemps.set(hoist.key, temp);
+            }
           if (b.opcode === 'control.repeat') {
             const n = a.times;
             const direct = profile.literalRepeat && n.opcode === 'constant' &&
@@ -475,9 +756,18 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             emit('    '+yieldCode);
             if (scheduled) emit('    if _ctx.stopped: '+finish());
           }
+            loopTemps = savedTemps;
           break;
         }
         case 'control.for': {
+            const hoists = hoistLoopInvariants(a.do.blocks, Boolean(b.yields));
+            const savedTemps = loopTemps;
+            loopTemps = new Map(savedTemps);
+            for (const hoist of hoists) {
+              const temp = name('hoist_', hoist.node.opcode.startsWith('op.') ? hoist.node.opcode.slice(3) : 'value');
+              emit(`var ${temp} = ${expr(hoist.node)}`);
+              loopTemps.set(hoist.key, temp);
+            }
           const loop = name('loop_', 'index');
           emit(`var ${loop} := 0`);
           if (containsReporter(a.count)) {
@@ -492,6 +782,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if (!b.yields) emit('    if not clock.consume_fuel(_ctx): '+finish());
           stack(a.do.blocks,depth+1);
           if (b.yields) { emit('    '+yieldCode); emit('    if _ctx.stopped: '+finish()); }
+            loopTemps = savedTemps;
           break;
         }
         case 'control.wait':
@@ -579,10 +870,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const sign={'op.add':'+','op.subtract':'-','op.multiply':'*','op.divide':'/'}[value.opcode];
           const selfRead=sign && read?.opcode==='var.get' && read.inputs.variable.id===a.variable.id && read.inputs.variable.scope===a.variable.scope && !containsReporter(value.inputs.right);
           const directTrial=operators.mode==='trial'&&operatorMap&&operators.proven.has(operatorMap.nodes.get(value));
-          if(selfRead && directTrial && !containsReporter(value)) {
+          if(selfRead && directTrial && types?.stable(t,a.variable) && !containsReporter(value)) {
             explainReviewed(operatorMap.nodes.get(value));
             const right=value.inputs.right;
-            emit(`${ref(a.variable)} ${sign}= ${statementExpr(expr(right.opcode==='cast.toNumber'?right.inputs.target:right))}`);
+            emit(`${ref(a.variable)} ${sign}= ${statementExpr(expr(right))}`);
           } else if(operators.mode==='off' && readability.collapseCasts && selfRead && types?.stable(t,a.variable)) {
             emit(`${ref(a.variable)} ${sign}= ${statementExpr(expr(value.inputs.right))}`);
           } else {
@@ -615,7 +906,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         case 'motion.setXY':
         case 'motion.setX':
         case 'motion.setY':
-          if (a.x && a.y) emit(`set_xy(${expr(a.x)}, ${expr(a.y)})`);
+          if (a.x && a.y) emitPosition(a.x, a.y, emit);
           else if (a.x) emit(`scratch_x = ${expr(a.x)}`);
           else emit(`scratch_y = ${expr(a.y)}`);
           break;
@@ -765,14 +1056,24 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         case 'looks.nextCostume':
           emit('costume = (costume + 1) % outfits.size()');
           break;
-        case 'looks.switchCostume':
-          emit(`switch_costume(${expr(a.costume)})`);
+        case 'looks.switchCostume': {
+          const hint = a.costume.opcode === 'constant' ? costumeIndices.get(a.costume.inputs.value) : undefined;
+          emit(`switch_costume(${expr(a.costume)}${hint === undefined ? '' : ', ' + hint})`);
           break;
-        default:
-          error(a.opcode || b.opcode);
+        }
+          default:
+            error(a.opcode || b.opcode);
+        }
+        if (b.opcode === 'var.set' || b.opcode === 'var.change') {
+          const id = String(b.inputs.variable.id);
+          for (const [key, entry] of reuseCache)
+            if (entry.arg || entry.deps.has(id)) reuseCache.delete(key);
+        } else reuseCache.clear();
       }
+      reuseCache = outerCache;
+      reuseCounts = outerCounts;
+      reuseActive = outerActive;
     }
-  }
 
   if (readability.sourceMap) lines.push('# Scratch variables (original scope and declaration order)');
   for (const v of t.vars) {

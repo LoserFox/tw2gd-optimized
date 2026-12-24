@@ -37,5 +37,13 @@ test('native operator probe preserves state, identifies mixed-type counterexampl
  assert.deepEqual(replay(dir+'/guarded',25),expected);
  assert.deepEqual(replay(dir+'/trial',25),expected);
  assert.match(trial.files.get('actors/actor_arrow/actor_arrow.gd'),/> 19\.0/);
+ // Simulate an earlier run where the string-valued score was only numeric.
+ // The current run must still coerce "hello" when it reaches the same site.
+ const numericOnly=structuredClone(profile);
+ delete numericOnly.selected;
+ for(const key of Object.keys(numericOnly.sites))numericOnly.sites[key]={match:1,diff:0,invalid:0};
+ const later=await emit(source,{operatorMode:'trial',operatorProfile:numericOnly});
+ await writeProject(dir+'/later',later);
+ assert.deepEqual(replay(dir+'/later',25),expected);
  await assert.rejects(emit(source,{operatorMode:'trial',operatorProfile:{...profile,source:'wrong'}}),/different SB3/);
 });

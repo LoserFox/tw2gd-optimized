@@ -16,6 +16,12 @@ static func raw_number(value: Variant) -> float:
 		return float(value)
 	if not value is String:
 		return NAN if is_same(value,null) else float(value)
+	# Menu inputs and flags are frequently one ASCII digit. Do not trim,
+	# allocate or run the general parser for this exact case.
+	if value.length() == 1:
+		var code: int = value.unicode_at(0)
+		if code >= 48 and code <= 57:
+			return float(code - 48)
 	var text: String = value.strip_edges()
 	# JS trim includes the non-ASCII whitespace used by comparison fixtures.
 	while not text.is_empty() and WHITESPACE.has(text.unicode_at(0)):
@@ -56,6 +62,8 @@ static func truth(value: Variant) -> bool:
 	return bool(value)
 
 static func text(value: Variant) -> String:
+	if value is String:
+		return value
 	if is_same(value,null):
 		return "undefined"
 	if value is float:
@@ -166,6 +174,12 @@ static func divide(a: Variant, b: Variant) -> float:
 static func equal(a: Variant, b: Variant) -> bool:
 	if a is float and b is float and not is_nan(a) and not is_nan(b):
 		return a == b
+	if a is String and b is String and a == b:
+		return true
+	if a is String and a == "" and b is float and is_finite(b):
+		return false
+	if b is String and b == "" and a is float and is_finite(a):
+		return false
 	return compare(a, b) == 0
 
 static func less(a: Variant, b: Variant) -> bool:

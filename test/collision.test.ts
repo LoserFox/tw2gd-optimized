@@ -117,6 +117,8 @@ func _initialize():
     var values=[]
     for color in fixture.colors:
       values.append(Collision.touching_color(tester,color))
+    var grouped=Collision.touching_colors(tester,fixture.colors)
+    if grouped != values: push_error("Batched and individual color queries disagree")
     results.append(values)
   print("TW2GD_COLLISION ",JSON.stringify(results))
   quit()

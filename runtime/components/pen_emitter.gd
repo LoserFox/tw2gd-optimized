@@ -10,6 +10,7 @@ var pen_diameter := 1.0
 var pen_params := {"color": 66.66, "saturation": 100.0, "brightness": 100.0, "transparency": 0.0}
 var pen_shade := 50.0
 var pen_ink := Color.BLUE
+var _hex_palette := {}
 
 # Keep color arithmetic in scalar doubles until quantization. Godot Color's
 # float32 channels otherwise accumulate hue drift across legacy changes.
@@ -89,6 +90,15 @@ func set_param(param: String, value: float, relative := false) -> void:
 func set_color(value: Variant) -> void:
 	var rgb: Array
 	if value is String and value.begins_with("#"):
+		if _hex_palette.has(value):
+			var cached: Array = _hex_palette[value]
+			pen_params.color = cached[0]
+			pen_params.saturation = cached[1]
+			pen_params.brightness = cached[2]
+			pen_params.transparency = 0.0
+			pen_shade = cached[3]
+			pen_ink = cached[4]
+			return
 		var color := Color.from_string(value, Color.BLACK)
 		rgb = [roundi(color.r * 255.0), roundi(color.g * 255.0), roundi(color.b * 255.0)]
 		pen_params.transparency = 0.0
@@ -100,6 +110,9 @@ func set_color(value: Variant) -> void:
 	set_hsv_from_bytes(rgb)
 	pen_shade = float(pen_params.brightness) / 2.0
 	update_pen_color()
+	# Cache the exact HSV round trip, including quantization and legacy shade.
+	if value is String and value.begins_with("#") and _hex_palette.size() < 32:
+		_hex_palette[value] = [pen_params.color, pen_params.saturation, pen_params.brightness, pen_shade, pen_ink]
 
 func set_legacy(value: float, hue: bool, relative: bool) -> void:
 	if hue:

@@ -12,10 +12,16 @@ function assetResource(target) {
  const xText=packed('PackedFloat64Array',xs.map(decimal)),yText=packed('PackedFloat64Array',ys.map(decimal)),resolutionText=packed('PackedFloat64Array',resolutions.map(decimal));
  const texturePaths=target.costumes.map(c=>quote('res://'+c.file));
  const streamPaths=target.sounds.map(s=>quote('res://'+s.file));
+ // Trimmed pages also store the packed alpha box and the page-table rows so
+ // the shader can map logical pixels back to tiles.
+ const pages=target.costumes.flatMap((c,i)=>c.sparse?
+   [i+': '+quote(['res://'+c.file,c.sparse.width,c.sparse.height,c.sparse.packedHeight,c.sparse.encoded,
+     c.sparse.rect.x,c.sparse.rect.y,c.sparse.rect.width,c.sparse.rect.height,c.sparse.pageRows])]:[]);
 
  lines.push('','[resource]','script = ExtResource("script")',
    'costume_names = '+packed('PackedStringArray',target.costumes.map(c=>quote(c.name))),
    'texture_paths = '+packed('PackedStringArray',texturePaths),
+   ...(pages.length ? ['sparse_pages = {'+pages.join(', ')+'}'] : []),
    'textures = Array[Texture2D]([])',
    'center_x = '+xText,
    'center_y = '+yText,

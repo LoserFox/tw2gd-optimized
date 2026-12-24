@@ -10,6 +10,18 @@ uniform float mosaic = 0.0;
 uniform float brightness = 0.0;
 uniform float ghost = 0.0;
 uniform vec2 logical_skin_size = vec2(1.0);
+uniform ivec2 sparse_size = ivec2(0);
+uniform ivec4 trim_rect = ivec4(0, 0, 0, 0);
+uniform int page_rows = 0;
+uniform sampler2D sparse_x : filter_nearest, repeat_disable;
+uniform sampler2D sparse_y : filter_nearest, repeat_disable;
+
+// Use the device's own nearest sampler at the original resolution. At texel
+// edges, truncating uv * size in GLSL can select the neighboring pixel.
+int unpack_axis(vec2 rg) {
+	ivec2 bytes = ivec2(rg * 255.0 + 0.5);
+	return bytes.x + bytes.y * 256;
+}
 
 vec3 to_hsv(vec3 color) {
 	float maximum = max(color.r, max(color.g, color.b));
@@ -59,7 +71,22 @@ void fragment() {
 		}
 	}
 	// Godot's ordinary Sprite2D textures use straight alpha.
-	vec4 texel = texture(TEXTURE, clamp(uv, vec2(0.0), vec2(1.0)));
+	uv = clamp(uv, vec2(0.0), vec2(1.0));
+	vec4 texel;
+	if (sparse_size.x > 0) {
+		// UV warps operate on the original canvas. Map into the packed alpha box
+		// first, then look up the tile: everything outside the box is transparent.
+		ivec2 pixel = ivec2(unpack_axis(texture(sparse_x, vec2(uv.x, 0.5)).rg),
+			unpack_axis(texture(sparse_y, vec2(0.5, uv.y)).rg)) - trim_rect.xy;
+		if (pixel.x < 0 || pixel.y < 0 || pixel.x >= trim_rect.z || pixel.y >= trim_rect.w) { discard; }
+		int slot = int(texelFetch(TEXTURE, pixel / 32, 0).a * 255.0 + 0.5) - 1;
+		if (slot < 0) { discard; }
+		ivec2 origin = ivec2(slot % 8, slot / 8) * 32;
+		origin.y += page_rows;
+		texel = texelFetch(TEXTURE, origin + pixel % 32, 0);
+	} else {
+		texel = texture(TEXTURE, uv);
+	}
 	if (hue_shift != 0.0) {
 		vec3 hsv = to_hsv(texel.rgb);
 		if (hsv.z < 0.055) {

@@ -21,6 +21,22 @@ var pen
 var collision_pen_pixels := false
 var fast_collision := false
 
+# Avoid replaying a backlog of expensive Pen draws before presenting one frame.
+# Leave headless tools and other projects embedding the scene alone.
+var _previous_step_limit := 0
+var _live_step_limit := 0
+
+func _enter_tree() -> void:
+	if get_parent() != get_tree().root or DisplayServer.get_name() == "headless":
+		return
+	if "--catch-up" in OS.get_cmdline_user_args():
+		return
+	if not ProjectSettings.get_setting("tw2gd/limit_catch_up", false):
+		return
+	_previous_step_limit = Engine.max_physics_steps_per_frame
+	_live_step_limit = mini(_previous_step_limit, ceili(Engine.physics_ticks_per_second / 60.0))
+	Engine.max_physics_steps_per_frame = _live_step_limit
+
 func _ready() -> void:
 	initialize_rng()
 	initialize_input()
@@ -313,5 +329,8 @@ func record_operator(site: String,result: String, operation: String, args: Array
 		stats.example={"frame":frame,"operation":operation,"input":values,"expected":operator_case_value(expected),"actual":operator_case_value(native[1]) if native[0] else null,"reason":native[2] if native.size()>2 else ("native operand types have no valid operator" if not native[0] else "native result or result type differs")}
 
 func _exit_tree() -> void:
+	if _previous_step_limit > 0 and Engine.max_physics_steps_per_frame == _live_step_limit:
+		Engine.max_physics_steps_per_frame = _previous_step_limit
+	_previous_step_limit = 0
 	if not operator_observations.is_empty():
 		print("TW2GD_OPERATOR_REPORT ",JSON.stringify(operator_observations))

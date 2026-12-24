@@ -500,14 +500,25 @@ static func scene_sample(actor, point: Vector2, candidates: Array, gpu_pen_data 
 		result.z=byte(result.z+bg)
 	return result
 
-static func touching_color(actor,target_value: Variant,mask_value: Variant=null) -> bool:
+static func touching_color(actor, target_value: Variant, mask_value: Variant = null) -> bool:
+	return touching_colors(actor, [target_value], mask_value)[0]
+
+# Scratch compares the high 5/5/4 bits of the composited RGB channels.
+static func color_key(r: int, g: int, b: int) -> int:
+	return ((r & 248) << 16) | ((g & 248) << 8) | (b & 240)
+
+static func touching_colors(actor, targets: Array, mask_value: Variant = null) -> Array[bool]:
+	var results: Array[bool] = []
+	results.resize(targets.size())
+	results.fill(false)
+	if targets.is_empty():
+		return results
 	prepare_actor(actor)
-	var target:=rgb(target_value)
-	var mask:=rgb(mask_value)
-	var has_mask:=not is_same(mask_value,null)
-	var own:=query_bounds(actor)
+	var mask := rgb(mask_value)
+	var has_mask := not is_same(mask_value, null)
+	var own := query_bounds(actor)
 	if not own.has_area():
-		return false
+		return results
 	var candidates:= []
 	for other in actor.clock.actors:
 		if other==actor or not other.visible or other.effects.ghost >= 100.0:
@@ -517,45 +528,63 @@ static func touching_color(actor,target_value: Variant,mask_value: Variant=null)
 			candidates.append(other)
 	candidates.sort_custom(func(a,b): return a.z_index>b.z_index)
 	var pen = actor.clock.pen
-	var pen_data := PackedByteArray()
-	var pen_w := 0
-	var pen_h := 0
 	var has_pen_ink: bool = pen != null and pen.has_ink
 	var use_windowed_gpu: bool = pen != null and not pen.headless and pen.surface != null
 	if has_pen_ink:
-		var stage_index:=candidates.find(actor.stage)
-		candidates.insert(stage_index if stage_index>=0 else candidates.size(),null)
+		var stage_index := candidates.find(actor.stage)
+		candidates.insert(stage_index if stage_index >= 0 else candidates.size(), null)
+	# Share the composed pixels only within this query. A new query may see
+	# different ink, costumes, effects, layer order or actor transforms.
+	if use_windowed_gpu and own.size.x < pen.PATCH_SIZE - 1 and own.size.y < pen.PATCH_SIZE - 1:
+		var data: PackedByteArray = pen.render_scene_patch(own, candidates)
+		if not data.is_empty():
+			var keys: Array[int] = []
+			var missing := {}
+			for value in targets:
+				var color := rgb(value)
+				var key := color_key(color.x, color.y, color.z)
+				keys.append(key)
+				missing[key] = true
+			var origin: Vector2i = pen.patch_cache_origin
+			var size: int = pen.PATCH_SIZE
+			for y in range(int(own.position.y), int(own.end.y) + 1):
+				var ly := y - origin.y
+				if ly < 0 or ly >= size:
+					continue
+				for x in range(int(own.position.x), int(own.end.x) + 1):
+					var lx := x - origin.x
+					if lx < 0 or lx >= size:
+						continue
+					var offset := (ly * size + lx) * 4
+					var key := color_key(data[offset], data[offset + 1], data[offset + 2])
+					if not missing.has(key):
+						continue
+					var point := Vector2(x, y)
+					var hit := matches(sample(actor, point, true), mask, true) if has_mask else alpha_touch(actor, point)
+					if hit:
+						missing.erase(key)
+						if missing.is_empty():
+							break
+				if missing.is_empty():
+					break
+			for i in keys.size():
+				results[i] = not missing.has(keys[i])
+			return results
+	# Keep the reference path for headless runs, large bounds and unavailable patches.
+	for i in targets.size():
+		results[i] = _scan_scene(actor, rgb(targets[i]), mask, has_mask, own, candidates, pen, has_pen_ink and use_windowed_gpu)
+	return results
+
+static func _scan_scene(actor, target: Vector3i, mask: Vector3i, has_mask: bool, own: Rect2, candidates: Array, pen, read_pen: bool) -> bool:
+	var pen_data := PackedByteArray()
+	var pen_w := 0
+	var pen_h := 0
 	var tr := target.x & 248
 	var tg := target.y & 248
 	var tb := target.z & 240
 	var no_stage_behind := candidates.size() == 1
 	var gpu_direct := false
-	# Use the tiny GPU patch compositor whenever a small hitbox overlaps sprites
-	# above Pen (e.g. Dusttrust's 3937x2283 overlay) so we never download giant
-	# textures to CPU RAM or run per-pixel GDScript shader sampling.
-	if use_windowed_gpu and own.size.x < pen.PATCH_SIZE - 1 and own.size.y < pen.PATCH_SIZE - 1:
-		var patch_data: PackedByteArray = pen.render_scene_patch(own, candidates)
-		if not patch_data.is_empty():
-			var ox: int = pen.patch_cache_origin.x
-			var oy: int = pen.patch_cache_origin.y
-			var ps: int = pen.PATCH_SIZE
-			for x in range(int(own.position.x), int(own.end.x) + 1):
-				var lx := x - ox
-				if lx < 0 or lx >= ps:
-					continue
-				for y in range(int(own.position.y), int(own.end.y) + 1):
-					var ly := y - oy
-					if ly < 0 or ly >= ps:
-						continue
-					var point := Vector2(x, y)
-					var hit := matches(sample(actor, point, true), mask, true) if has_mask else alpha_touch(actor, point)
-					if not hit:
-						continue
-					var pidx := (ly * ps + lx) * 4
-					if (patch_data[pidx] & 248) == tr and (patch_data[pidx + 1] & 248) == tg and (patch_data[pidx + 2] & 240) == tb:
-						return true
-			return false
-	if has_pen_ink and use_windowed_gpu:
+	if read_pen:
 		pen_data = pen.ensure_gpu_image()
 		pen_w = pen.stage_width
 		pen_h = pen.stage_height
