@@ -1,0 +1,1047 @@
+{
+  "total": 114,
+  "counts": {
+    "unsupported": 75,
+    "assertion-match": 10,
+    "codegen": 28,
+    "error": 1
+  },
+  "report": [
+    {
+      "fixture": "execute/forkphorus-105-contains.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-112.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-263-NaN.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-264-setCostume.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "looks.switchBackdrop",
+        "procedures_call",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-285-variable-id-name-desync.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-56-NaN.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-58-list-reference.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "list.contents",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-66-insert.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "list.instert",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-70.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "op.letterOf",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-and-or-not-cast-to-boolean.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "assertion-match",
+      "assertions": 3
+    },
+    {
+      "fixture": "execute/forkphorus-befunge-eratosthenes.sb3",
+      "targets": 3,
+      "procedures": 15,
+      "status": "unsupported",
+      "opcodes": [
+        "sensing.of.var",
+        "op.letterOf",
+        "control.stopAll",
+        "sensing_askandwait",
+        "control.stopScript"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-broadcast-self-restart-delay.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "event_whenbroadcastreceived",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-cannot-forceQueue-after-broadcast.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "event_whenbroadcastreceived"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-change-size-NaN.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/forkphorus-costume-name-infinity-nan.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/forkphorus-for-each-in.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "control.for",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-glide-negative-time.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event_whenbroadcastreceived",
+        "event.broadcast",
+        "motion_glidesecstoxy"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-glide-xy-NaN.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "motion_glidesecstoxy"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-mathop-NaN.sb3",
+      "targets": 3,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "op.sin",
+        "op.cos",
+        "op.tan",
+        "op.asin",
+        "op.acos",
+        "op.ln",
+        "op.log"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-negative-zero.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-operators-output-NaN.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/forkphorus-operators.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "op.letterOf",
+        "op.asin",
+        "op.ln",
+        "op.log",
+        "op.e^",
+        "op.10^",
+        "op.sin",
+        "op.cos",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-preserve-order-after-stop-other-scripts.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "control.stopOthers",
+        "list.contents",
+        "event_whenbroadcastreceived",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-procedure-definition-order.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-run-blocks-after-self-broadcast.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "event_whenbroadcastreceived",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-scripts-run-after-stop-all.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "unsupported",
+      "opcodes": [
+        "event_whenbroadcastreceived",
+        "event.broadcast",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-stop-other-scripts-in-sprite.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "control.stopOthers",
+        "event_whenbroadcastreceived"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-string-functions.sb3",
+      "targets": 2,
+      "procedures": 19,
+      "status": "unsupported",
+      "opcodes": [
+        "procedures_call",
+        "op.letterOf",
+        "list.contents",
+        "list.instert",
+        "control.stopScript",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/forkphorus-tangent.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "op.tan"
+      ]
+    },
+    {
+      "fixture": "execute/order-library-reverse.sb3",
+      "targets": 4,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/order-library.sb3",
+      "targets": 4,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-1e-324.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-NaN.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "op.acos",
+        "op.asin",
+        "op.ln",
+        "op.log",
+        "op.sin",
+        "op.cos",
+        "op.tan"
+      ]
+    },
+    {
+      "fixture": "execute/tw-add-can-return-nan.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-all-at-once.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-analyze-yields-due-to-direct-recursion.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "procedures.call"
+      ]
+    },
+    {
+      "fixture": "execute/tw-automatic-variable-creation-literal-null-id.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "my variable"
+      ]
+    },
+    {
+      "fixture": "execute/tw-block-with-null-for-variable-id.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcastAndWait",
+        "event_whenbroadcastreceived"
+      ]
+    },
+    {
+      "fixture": "execute/tw-boolean-arguments-are-not-cast.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-broadcast-id-and-name-desync.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event_whenbroadcastreceived",
+        "event.broadcastAndWait"
+      ]
+    },
+    {
+      "fixture": "execute/tw-cast-boolean-to-number.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-change-size-does-not-use-rounded-size.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-color-input-returns-hex.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-comparison-matrix-inline.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "assertion-match",
+      "assertions": 0
+    },
+    {
+      "fixture": "execute/tw-comparison-matrix-runtime.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "assertion-match",
+      "assertions": 0
+    },
+    {
+      "fixture": "execute/tw-compatibility-layer-type-barrier.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "looks_sayforsecs"
+      ]
+    },
+    {
+      "fixture": "execute/tw-coordinate-precision.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "sensing.of.x"
+      ]
+    },
+    {
+      "fixture": "execute/tw-counter.sb3",
+      "targets": 3,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "control.counter",
+        "control.counterIncr",
+        "control.counterClear",
+        "event.broadcast",
+        "event_whenbroadcastreceived"
+      ]
+    },
+    {
+      "fixture": "execute/tw-custom-report-repeat.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "argument_reporter_string_number",
+        "procedures.call",
+        "procedures.return"
+      ]
+    },
+    {
+      "fixture": "execute/tw-delete-clone.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "control_start_as_clone",
+        "control.createClone",
+        "control.deleteClone"
+      ]
+    },
+    {
+      "fixture": "execute/tw-exit-state-accounts-for-yields-in-procedures.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "argument_reporter_string_number"
+      ]
+    },
+    {
+      "fixture": "execute/tw-for-each-variable-type.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "control.for"
+      ]
+    },
+    {
+      "fixture": "execute/tw-forkphorus-515-boolean-number-comparison.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-forkphorus-515-non-finite-direction.sb3",
+      "targets": 3,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-forkphorus-515-random-with-invalid-number-with-period.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-forkphorus-515-variable-id-name-desync-name-fallback.sb3",
+      "targets": 3,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-forkphorus-515-wait-zero-seconds-in-warp-mode.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event_whenflagclicked"
+      ]
+    },
+    {
+      "fixture": "execute/tw-gh-201-stop-script-does-not-reevaluate-arguments.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "unsupported",
+      "opcodes": [
+        "procedures.call",
+        "control.stopScript"
+      ]
+    },
+    {
+      "fixture": "execute/tw-gh-249-quicksort.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "control.while",
+        "control.stopScript"
+      ]
+    },
+    {
+      "fixture": "execute/tw-infinity-equals-Infinity.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "sensing.answer"
+      ]
+    },
+    {
+      "fixture": "execute/tw-letter-and-item-index.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "op.letterOf"
+      ]
+    },
+    {
+      "fixture": "execute/tw-list-any.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "list.instert"
+      ]
+    },
+    {
+      "fixture": "execute/tw-list-search-and-get.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "assertion-match",
+      "assertions": 13
+    },
+    {
+      "fixture": "execute/tw-loop-condition-optimization-gh-276.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "control.while"
+      ]
+    },
+    {
+      "fixture": "execute/tw-loop-input-changes-variable-type.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "unsupported",
+      "opcodes": [
+        "control.for",
+        "control.while",
+        "procedures.call",
+        "sound_setvolumeto",
+        "sound_volume",
+        "procedures.return"
+      ]
+    },
+    {
+      "fixture": "execute/tw-mod-constant-divisor.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "assertion-match",
+      "assertions": 84
+    },
+    {
+      "fixture": "execute/tw-non-warp-loop-condition-analysis.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-number-with-leading-zero-analysis.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-obsolete-blocks.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "sensing_userid",
+        "motion_xscroll",
+        "motion_yscroll",
+        "motion_scroll_right",
+        "motion_scroll_up",
+        "motion_align_scene",
+        "looks_setstretchto",
+        "looks_changestretchby",
+        "looks_hideallsprites"
+      ]
+    },
+    {
+      "fixture": "execute/tw-one-divide-negative-zero.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-optimize-procedure-call-arguments.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-preciseProjectTimer-drift-453118719.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event_whengreaterthan",
+        "hat.edge"
+      ]
+    },
+    {
+      "fixture": "execute/tw-prefers-first-occurence-of-procedure-387608267.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-procedure-argument-name-is-literal-number.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-procedure-arguments-with-same-name.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-procedure-call-resets-variable-input-types-430811055.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-procedure-code-has-multiple-variants.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-procedure-prototype-exists-but-not-definition-549160843.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "procedures_prototype",
+        "noop"
+      ]
+    },
+    {
+      "fixture": "execute/tw-procedure-return-exit-state-analysis.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "procedures.call",
+        "procedures.return"
+      ]
+    },
+    {
+      "fixture": "execute/tw-procedure-return-non-existant.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "unsupported",
+      "opcodes": [
+        "procedures.call",
+        "control.stopOthers",
+        "procedures.return"
+      ]
+    },
+    {
+      "fixture": "execute/tw-procedure-return-non-existent.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "noop"
+      ]
+    },
+    {
+      "fixture": "execute/tw-procedure-return-recursion.sb3",
+      "targets": 2,
+      "procedures": 5,
+      "status": "unsupported",
+      "opcodes": [
+        "procedures.call",
+        "control.stopOthers",
+        "procedures.return"
+      ]
+    },
+    {
+      "fixture": "execute/tw-procedure-return-side-effect-analysis.sb3",
+      "targets": 2,
+      "procedures": 2,
+      "status": "unsupported",
+      "opcodes": [
+        "procedures.call",
+        "procedures.return"
+      ]
+    },
+    {
+      "fixture": "execute/tw-procedure-return-simple.sb3",
+      "targets": 2,
+      "procedures": 9,
+      "status": "unsupported",
+      "opcodes": [
+        "procedures.call",
+        "procedures.return"
+      ]
+    },
+    {
+      "fixture": "execute/tw-procedure-return-stops-scripts.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcastAndWait",
+        "event_whenbroadcastreceived",
+        "procedures.return"
+      ]
+    },
+    {
+      "fixture": "execute/tw-procedure-return-warp.sb3",
+      "targets": 2,
+      "procedures": 3,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopOthers",
+        "procedures.call",
+        "procedures.return"
+      ]
+    },
+    {
+      "fixture": "execute/tw-promise-loop-double-yield-kouzeru.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "sound_seteffectto",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/tw-recursive-procedure-variable-types.sb3",
+      "targets": 2,
+      "procedures": 4,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopScript"
+      ]
+    },
+    {
+      "fixture": "execute/tw-repeat-analysis-doesnt-reanalyze.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "assertion-match",
+      "assertions": 1
+    },
+    {
+      "fixture": "execute/tw-repeat-procedure-reporter-infinite-analyzer-loop.sb3",
+      "status": "error",
+      "error": "Missing block bd"
+    },
+    {
+      "fixture": "execute/tw-repeat-until-false-item-from-list.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "assertion-match",
+      "assertions": 1
+    },
+    {
+      "fixture": "execute/tw-restart-broadcast-threads.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "event_whenbroadcastreceived"
+      ]
+    },
+    {
+      "fixture": "execute/tw-rotate-by-decimal-without-leading-zero.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-safe-procedure-argument-casting.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "assertion-match",
+      "assertions": 2
+    },
+    {
+      "fixture": "execute/tw-self-restarting-script-keeps-running-until-yield.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "event_whenbroadcastreceived"
+      ]
+    },
+    {
+      "fixture": "execute/tw-sensing-of-non-existent-costume-name.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "sensing.of.costumeName"
+      ]
+    },
+    {
+      "fixture": "execute/tw-sensing-of.sb3",
+      "targets": 3,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "sensing.of.backdropNumber",
+        "sensing.of.backdropName",
+        "sensing.of.volume",
+        "sensing.of.var",
+        "sensing.of.x",
+        "sensing.of.y",
+        "sensing.of.direction",
+        "sensing.of.costumeNumber",
+        "sensing.of.costumeName",
+        "sensing.of.size",
+        "sensing.of"
+      ]
+    },
+    {
+      "fixture": "execute/tw-simple-string-operations.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "op.letterOf"
+      ]
+    },
+    {
+      "fixture": "execute/tw-sound-menu-avoids-number-literal-if-name-conflict.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-stage-cannot-move-layers.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "looks.forwardLayers",
+        "event_whenbroadcastreceived",
+        "event.broadcastAndWait"
+      ]
+    },
+    {
+      "fixture": "execute/tw-state-analysis-understands-stop-this-script.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "control.stopScript"
+      ]
+    },
+    {
+      "fixture": "execute/tw-stop-all.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "event_whengreaterthan",
+        "hat.edge",
+        "control.stopAll"
+      ]
+    },
+    {
+      "fixture": "execute/tw-subtract-can-return-nan.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "codegen"
+    },
+    {
+      "fixture": "execute/tw-tab-equals-zero.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "event_whenbroadcastreceived"
+      ]
+    },
+    {
+      "fixture": "execute/tw-tangent.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "op.tan"
+      ]
+    },
+    {
+      "fixture": "execute/tw-true-equals-1.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "assertion-match",
+      "assertions": 8
+    },
+    {
+      "fixture": "execute/tw-unsafe-equals.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "assertion-match",
+      "assertions": 14
+    },
+    {
+      "fixture": "execute/tw-wait-until-condition-gh-277.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "event_whenbroadcastreceived"
+      ]
+    },
+    {
+      "fixture": "execute/tw-warp-loop-condition-analysis.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "control.while"
+      ]
+    },
+    {
+      "fixture": "execute/tw-warp-repeat-until-timer-greater-than.sb3",
+      "targets": 2,
+      "procedures": 1,
+      "status": "unsupported",
+      "opcodes": [
+        "sensing.daysSince2000",
+        "control.while"
+      ]
+    },
+    {
+      "fixture": "execute/tw-when-backdrop-switches-to-next-backdrop.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event_whenbackdropswitchesto",
+        "looks.nextBackdrop"
+      ]
+    },
+    {
+      "fixture": "execute/tw-when-backdrop-switches-to-switch-backdrop-to.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event_whenbackdropswitchesto",
+        "looks.switchBackdrop"
+      ]
+    },
+    {
+      "fixture": "execute/tw-zombie-cube-escape-284516654.sb3",
+      "targets": 2,
+      "procedures": 0,
+      "status": "unsupported",
+      "opcodes": [
+        "event.broadcast",
+        "event_whenbroadcastreceived"
+      ]
+    },
+    {
+      "fixture": "load-extensions/confirm-load/pen-dolphin-3d.sb3",
+      "targets": 5,
+      "procedures": 19,
+      "status": "unsupported",
+      "opcodes": [
+        "looks.switchBackdrop",
+        "event.broadcastAndWait",
+        "event_whenbroadcastreceived",
+        "event_broadcast",
+        "event.broadcast",
+        "sensing.of.var",
+        "op.cos",
+        "op.sin"
+      ]
+    }
+  ]
+}

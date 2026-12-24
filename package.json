@@ -1,0 +1,31 @@
+{
+  "name": "tw2gd",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Compile native Scratch scripts through TurboWarp IR to editable Godot 4 projects",
+  "packageManager": "pnpm@12.15.0",
+  "bin": {
+    "tw2gd": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22.14"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc -p tsconfig.typecheck.json",
+    "fixtures": "node scripts/fetch-fixtures.ts",
+    "test": "node --test test/*.test.ts",
+    "demo": "node src/cli.ts examples/demo.sb3 build/demo",
+    "lab": "node src/lab/run.ts"
+  },
+  "dependencies": {
+    "@turbowarp/jszip": "^4.0.0",
+    "scratch-vm": "https://codeload.github.com/TurboWarp/scratch-vm/tar.gz/1b700bf6530aa26466cf584ccba8069133bc53ab"
+  },
+  "devDependencies": {
+    "@turbowarp/types-tw": "https://codeload.github.com/TurboWarp/types-tw/tar.gz/4842d5a943d1bb59d313304bad5985793c5f3bc7",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

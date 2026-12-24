@@ -1,0 +1,978 @@
+import twEnums from 'scratch-vm/src/compiler/enums.js';
+const { InputType } = twEnums;
+import { numericParameters, contextFreeProcedures, commandProcedures, numericArgumentUse } from './analysis.ts';
+import {specs as functionSpecs,foldDegrees} from './native-functions.ts';
+import {ops as operatorSymbols,names as operatorNames,operatorSites,reviewId,operationDescription} from './operators.ts';
+import { wrapLines, namespaceMath } from './readability.ts';
+const quote = JSON.stringify;
+function literal(value) {
+  if (Array.isArray(value)) return '[' + value.map(literal).join(', ') + ']';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return Number.isNaN(value) ? 'NAN' : value > 0 ? 'INF' : '-INF';
+    if (Object.is(value, -0)) return '-0.0';
+    // Godot can parse long decimal tokens one ULP away from the Scratch JS
+    // double. Preserve the actual payload for high-magnitude numeric data.
+    if (Math.abs(value) >= 1e15 || (!Number.isInteger(value) && (String(value).includes('e') || String(value).replace(/[^0-9]/g,'').length>16))) {
+      const bytes = Buffer.alloc(8);
+      bytes.writeDoubleLE(value);
+      return `exact_float("${bytes.toString('hex')}")`;
+    }
+    return /[.e]/.test(String(value)) ? String(value) : value + '.0';
+  }
+  if (typeof value === 'boolean' || typeof value === 'string') return quote(value);
+  throw Error('Invalid literal');
+}
+
+// Prefix all user symbols so a name can never shadow an engine member or keyword.
+function symbols() {
+  const used = new Set();
+  return (prefix, label) => {
+    const stem =
+      prefix +
+      label
+        .replace(/%[sbn]/g, '')
+        .trim()
+        .replace(/[^\p{L}\p{N}_]+/gu, '_')
+        .toLowerCase();
+    let result = stem;
+    for (let n = 2; used.has(result); n++) result = stem + '_' + n;
+    used.add(result);
+    return result;
+  };
+}
+function statementExpr(value) {
+  if(!value.startsWith('(')||!value.endsWith(')'))return value;
+  let depth=0,quoted=false,escaped=false;
+  for(let i=0;i<value.length;i++){
+    const c=value[i];
+    if(quoted){if(escaped)escaped=false;else if(c==='\\')escaped=true;else if(c==='"')quoted=false;continue;}
+    if(c==='"'){quoted=true;continue;}
+    if(c==='(')depth++;
+    else if(c===')'&&--depth===0&&i!==value.length-1)return value;
+  }
+  return depth===0?value.slice(1,-1):value;
+}
+function bindings(target, aliases) {
+  const name = symbols();
+  return new Map(target.vars.map((v) => [v.id, aliases?.variables.get(v.id) || name(v.type === 'list' ? 'list_' : 'v_', v.name)]));
+}
+
+function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<any, any> = new Map(), scheduled = false, readability: Record<string, any> = {}, metadata: Record<string, any> = {}, types: any = null, aliases: any = null, operators: Record<string, any> = {mode:'off',proven:new Set()}, broadcasts: any = null, inputs: any = null) {
+  const lines = ['extends "res://compat/actor.gd"', ''];
+  const name = symbols();
+  const operatorMap=operators.enabled?operatorSites(t):null;
+  if(operatorMap){metadata.operatorSites=operatorMap.sites;for(const row of operatorMap.sites)row.file=metadata.file;}
+  const free = readability.contextFreeProcedures ? contextFreeProcedures(t) : new Set();
+  const commands=readability.commandProcedures?commandProcedures(t):new Set();
+  const context = variant => scheduled && !free.has(variant);
+  if (readability.sourceMap) {
+    lines.push('# Actor: ' + quote(t.name), '# Original Scratch script and block locations: source-map.json', '');
+    metadata.functions = []; metadata.blocks = [];
+    metadata.variables = t.vars.map(v=>({id:v.id,label:v.name,name:locals.get(v.id)}));
+  }
+  if (readability.splitAssets&&!readability.nativeAssetResources) lines.push('const Assets = preload("res://' + metadata.assets + '")', '');
+  const procs = new Map<string, any>(t.procedures.map((p) => [p.variant, { ...p, fn: aliases?.procedures.get(p.variant)?.name || name('proc_', p.name) }]));
+  const flags = [],
+    keyHats = [],
+    clickHats = [],
+    broadcastHats = [], cloneHats = [], backdropHats = [], edgeHats = [];
+  const signatures = profile.numericParameters ? numericParameters(t) : new Map();
+  const numericUse = readability.numericArguments && !probe ? numericArgumentUse(t) : new Map();
+  const numericArg = (variant,i) => signatures.get(variant)?.[i] || numericUse.get(variant)?.[i];
+  let params, current, owner;
+  function error(opcode, reason = 'Unsupported TurboWarp IR') {
+    errors.push({ target: t.name, block: current, opcode, reason });
+    return 'null';
+  }
+  function ref(v) {
+    const global = v.scope === 'stage';
+    const ident = (global ? globals : locals).get(String(v.id));
+    if (!ident) return error(v.name, 'Unbound variable');
+    return (global ? 'stage.' : '') + ident;
+  }
+  let exprEmit;
+  const finish = () => owner.variant && !commands.has(owner.variant) ? 'return ""' : 'return';
+  function containsReporter(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (node.opcode === 'procedures.call' && node.type !== undefined) return true;
+    return Object.values(node).some(containsReporter);
+  }
+  function freeze(value) {
+    if (!exprEmit) return error('procedures.call','Reporter in an unsupported event predicate');
+    const temp = name('value_', 'tmp');
+    exprEmit(`var ${temp}: Variant = ${value}`);
+    return temp;
+  }
+  function procCall(a, asInput) {
+    const p = procs.get(a.variant);
+    if (!p) return error('procedures.call','Missing ' + a.variant);
+    if (!scheduled && p.yields) return error('procedures.call','Yielding call requires scheduler');
+    const recursive = scheduled && !owner.warp && owner.name === p.name;
+    const capture = recursive || a.arguments.some(containsReporter);
+    const args = a.arguments.map((arg,i) => {
+      const value=capture?freeze(expr(arg)):expr(arg);
+      return numericUse.get(p.variant)?.[i] && (!arg.type||(arg.type&~InputType.NUMBER)!==0) ? `number(${value})` : value;
+    });
+    if (recursive) {
+      exprEmit('await clock.yield_thread(_ctx)');
+      exprEmit('if _ctx.stopped: '+finish());
+    }
+    const call = `${p.yields ? 'await ' : ''}${p.fn}(${[...(context(p.variant)?['_ctx']:[]),...args].join(', ')})`;
+    if (asInput) {
+      const temp = freeze(call);
+      if (context(p.variant)) exprEmit('if _ctx.stopped: '+finish());
+      return temp;
+    }
+    return call;
+  }
+  function expr(node) {
+    if (!containsReporter(node)) return rawExpr(node);
+    if (!exprEmit) return error('procedures.call','Reporter in an unsupported event predicate');
+    if (node.opcode === 'procedures.call') return procCall(node.inputs,true);
+    if (node.opcode === 'op.and' || node.opcode === 'op.or') {
+      const a = node.inputs;
+      const temp = freeze(expr(a.left));
+      const prev = exprEmit;
+      prev(`if ${node.opcode==='op.or'?'not ':''}truth(${temp}):`);
+      exprEmit = line => prev('    '+line);
+      const rhs = expr(a.right);
+      exprEmit(`${temp} = ${rhs}`);
+      exprEmit = prev;
+      return temp;
+    }
+    // Once there is a reporter anywhere in an input expression, materialize
+    // operands in source order. This keeps reads before calls that write their
+    // variables and permits cancellation before committing parent side effects.
+    function ordered(value) {
+      if (!value || typeof value !== 'object') return value;
+      if (Array.isArray(value)) return value.map(ordered);
+      if (value.opcode && value.inputs) return {opcode:'temporary',inputs:{name:freeze(expr(value))}};
+      return Object.fromEntries(Object.entries(value).map(([key,child])=>[key,ordered(child)]));
+    }
+    return rawExpr({...node,inputs:ordered(node.inputs)});
+  }
+  const explained=new Set();
+  function explainFallback(id,opcode) {
+    const counts=operators.observations?.[id];
+    if(!readability.sourceMap||!exprEmit||!id||explained.has(id)||(!counts?.diff&&!counts?.invalid&&!operators.trajectoryCases?.[id]&&!operators.decisions?.[id]))return;
+    explained.add(id);
+    const desc=operationDescription(opcode);
+    exprEmit('# Scratch semantics: '+desc.compat+'; native '+desc.native+' rejected ['+reviewId(id)+']');
+  }
+  function explainReviewed(id) {
+    if(readability.sourceMap&&exprEmit&&operators.decisions?.[id]?.decision==='native'&&operators.observations?.[id]?.diff&&!explained.has(id)){
+      explained.add(id);
+      exprEmit('# Explicit human-reviewed native deviation ['+reviewId(id)+']; see operator-review.json.');
+    }
+  }
+  function rawExpr(node) {
+    const { opcode: op, inputs: a } = node;
+    const site=operatorMap?.byId.get(operatorMap.nodes.get(node));
+    if(site)site.line=lines.length+1;
+    // Optional counterexample-driven native-operator experiment. No
+    // duplicated operand evaluation: the probe/guard receives each raw
+    // operand once, and a trial writes the actual native GDScript operator.
+    if(operatorMap && operators.mode!=='off' && Object.hasOwn(operatorSymbols,op) && !containsReporter(node)) {
+      const id=operatorMap.nodes.get(node);
+      const comparison=['op.less','op.greater','op.equals'].includes(op);
+      const cast=x=>x.opcode==='cast.toNumber';
+      const safe=x=>cast(x)||(x.type&&(x.type&~InputType.NUMBER)===0);
+      if(id && (comparison || (safe(a.left)&&safe(a.right)))) {
+        const operand=x=>expr(!comparison&&cast(x)?x.inputs.target:x);
+        if(operators.mode==='probe')return `probe_operator(${quote(id)}, ${quote(operatorNames[op])}, ${operand(a.left)}, ${operand(a.right)})`;
+        if(operators.mode==='guarded') {
+          const numeric=x=>{
+            const raw=!comparison&&cast(x)?x.inputs.target:x;
+            if(raw.opcode==='constant')return typeof raw.inputs.value==='number'&&!Number.isNaN(raw.inputs.value);
+            if(raw.opcode==='var.get')return types?.stable(t,raw.inputs.variable);
+            if(raw.opcode==='procedures.argument')return numericArg(owner.variant,raw.inputs.index);
+            return raw.opcode==='cast.toNumber'||(raw.type&&(raw.type&~InputType.NUMBER)===0);
+          };
+          if(numeric(a.left)&&numeric(a.right))return `(${operand(a.left)} ${operatorSymbols[op]} ${operand(a.right)})`;
+          return `native_operator(${quote(operatorNames[op])}, ${operand(a.left)}, ${operand(a.right)})`;
+        }
+        if(operators.mode==='trial'&&operators.proven.has(id)){explainReviewed(id);return `(${operand(a.left)} ${operatorSymbols[op]} ${operand(a.right)})`;}
+        if(operators.mode==='trial')explainFallback(id,op);
+        // Missing, unobserved or differing nodes go through normal emission.
+      }
+    }
+    if(operatorMap && operators.functionMode!=='off' && Object.hasOwn(functionSpecs,op)&&!containsReporter(node)){
+      const id=operatorMap.nodes.get(node), spec=functionSpecs[op];
+      // Direct String.substr reverses receiver and index evaluation. Do not
+      // speculate across RNG, list-random indexing or custom reporter calls.
+      const noEffects=x=>!x||typeof x!=='object'||(!['op.random','procedures.call','list.get','compat'].includes(x.opcode)&&Object.values(x).every(noEffects));
+      if(id&&(op!=='op.letterOf'||(noEffects(a.letter)&&noEffects(a.string)))){
+        let args;
+        if(op==='op.mod')args=[expr(a.left),expr(a.right)];
+        else if(op==='op.length')args=[expr(a.string)];
+        else if(op==='op.letterOf')args=[expr(a.letter.opcode==='cast.toInteger'?a.letter.inputs.target:a.letter),expr(a.string)];
+        else if(op.startsWith('list.'))args=[ref(a.list),expr(op==='list.get'?a.index:a.item)];
+        else args=[expr(a.value)];
+        if(operators.functionMode==='probe')return `probe_native_function(${quote(id)}, ${quote(spec.name)}, [${args.join(', ')}])`;
+        if(operators.functionMode==='guarded')return `native_function(${quote(spec.name)}, [${args.join(', ')}])`;
+        if(operators.functionMode==='trial'&&operators.proven.has(id)){
+          explainReviewed(id);
+          const [x,y]=args;
+          switch(op){
+            case 'op.round': return `roundf(${x})`;
+            case 'op.sin':case 'op.cos':case 'op.tan': {
+              const folded=readability.foldDegrees?foldDegrees(a.value):null;
+              if(folded!==null&&readability.sourceMap&&exprEmit)exprEmit('# foldDegrees: constant mathematical angle; equivalent radians, not sprite heading.');
+              return `${spec.name}(${folded??`deg_to_rad(${x})`})`;
+            }
+            case 'op.asin':case 'op.acos':case 'op.atan':return `rad_to_deg(${spec.name}(${x}))`;
+            case 'op.mod':return `fmod(${x}, ${y})`;
+            case 'op.length':return `float((${x}).length())`;
+            case 'op.letterOf':return `(${y}).substr(int(number(${x})) - 1, 1)`;
+            case 'list.get':return `${x}[floori(number(${y})) - 1]`;
+            case 'list.indexOf':return `float(${x}.find(${y}) + 1)`;
+            case 'list.contains':return `${x}.has(${y})`;
+          }
+        }
+        if(operators.functionMode==='trial')explainFallback(id,op);
+      }
+    }
+    const infix = {
+      'op.add': '+',
+      'op.subtract': '-',
+      'op.multiply': '*',
+      'op.divide': '/',
+      'op.and': 'and',
+      'op.or': 'or',
+      'op.join': '+',
+    };
+    const isStaticFloat = (x, allowCast = true) => {
+      const raw = allowCast && x.opcode === 'cast.toNumber' ? x.inputs.target : x;
+      if (raw.opcode === 'constant') return typeof raw.inputs.value === 'number' && Number.isFinite(raw.inputs.value);
+      if (raw.opcode === 'var.get') return Boolean(types?.stable(t, raw.inputs.variable));
+      if (raw.opcode === 'procedures.argument') return Boolean(numericArg(owner.variant, raw.inputs.index));
+      return raw.type !== undefined && raw.type !== 0 && (raw.type & ~InputType.NUMBER) === 0;
+    };
+    const nonZeroConst = (x) => {
+      const raw = x.opcode === 'cast.toNumber' ? x.inputs.target : x;
+      return raw.opcode === 'constant' && typeof raw.inputs.value === 'number' && Number.isFinite(raw.inputs.value) && raw.inputs.value !== 0;
+    };
+    if (Object.hasOwn(infix, op)) {
+      const helper={'op.add':'scratch_add','op.subtract':'scratch_subtract','op.multiply':'scratch_multiply','op.divide':'scratch_divide'}[op];
+      // Upgrade statically proved finite-float arithmetic directly to native
+      // GDScript operators; downgrade uncertain/Variant sites to sMath helpers.
+      if(readability.arithmeticHelpers && helper && !containsReporter(node)) {
+        const cast=x=>x.opcode==='cast.toNumber';
+        const safe=x=>cast(x)||(x.type && (x.type&~InputType.NUMBER)===0);
+        const operand=x=>expr(cast(x)?x.inputs.target:x);
+        if(readability.collapseCasts && isStaticFloat(a.left) && isStaticFloat(a.right) && (op !== 'op.divide' || nonZeroConst(a.right))) {
+          return `(${operand(a.left)} ${infix[op]} ${operand(a.right)})`;
+        }
+        if((cast(a.left)||cast(a.right)) && safe(a.left) && safe(a.right)) {
+          return `${helper}(${operand(a.left)}, ${operand(a.right)})`;
+        }
+      }
+      return `(${expr(a.left)} ${infix[op]} ${expr(a.right)})`;
+    }
+    const cmp = { 'op.less': '<', 'op.greater': '>', 'op.equals': '==' };
+    if (Object.hasOwn(cmp, op)) {
+      if(readability.collapseCasts&&isStaticFloat(a.left,false)&&isStaticFloat(a.right,false))return `(${expr(a.left)} ${cmp[op]} ${expr(a.right)})`;
+      if(readability.arithmeticHelpers)return `scratch_${({ 'op.less':'less','op.greater':'greater','op.equals':'equal'})[op]}(${expr(a.left)}, ${expr(a.right)})`;
+      return `compare(${expr(a.left)}, ${expr(a.right)}) ${cmp[op]} 0`;
+    }
+    const fn = {
+      'op.round': 'scratch_round',
+      'op.abs': 'absf',
+      'op.floor': 'floorf',
+      'op.ceiling': 'ceilf',
+      'op.sqrt': 'sqrt',
+    };
+    if (Object.hasOwn(fn, op)) return `${fn[op]}(${expr(a.value)})`;
+    switch (op) {
+      case 'constant':
+        return literal(a.value);
+      case 'temporary': return a.name;
+      case 'noop': return '""';
+      case 'var.get':
+        return ref(a.variable);
+      case 'procedures.argument':
+        return params[a.index] ?? error(op, 'Missing argument');
+      case 'cast.toInteger':
+        return `scratch_int32(${expr(a.target)})`;
+      case 'control.counter': return 'float(clock.counter)';
+      case 'sensing.answer': return 'clock.answer';
+      case 'cast.toNumber':
+        if(readability.collapseCasts) {
+          const target=a.target;
+          // NUMBER (not NUMBER_OR_NAN) guarantees the conversion is identity.
+          if(target.opcode==='constant' && typeof target.inputs.value==='number' && !Number.isNaN(target.inputs.value))return expr(target);
+          if(target.opcode==='cast.toNumber')return expr(target);
+          if(target.opcode==='var.get' && types?.stable(t,target.inputs.variable))return expr(target);
+          if(target.type && (target.type&~InputType.NUMBER)===0 && ['cast.toInteger','op.length','list.length','list.indexOf','op.abs','op.floor','op.ceiling','op.round','op.add','op.subtract','op.multiply','op.divide','op.mod','op.random','op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.sqrt','op.ln','op.log','op.e^','op.10^','motion.x','motion.y','motion.direction','looks.size','looks.costumeNumber','looks.backdropNumber','timer.get'].includes(target.opcode))return expr(target);
+        }
+        if (
+          a.target.opcode === 'procedures.argument' &&
+          numericArg(owner.variant,a.target.inputs.index)
+        )
+          return expr(a.target);
+        return `number(${expr(a.target)})`;
+      case 'cast.toString':
+        return `text_of(${expr(a.target)})`;
+      case 'cast.toBoolean':
+        return `truth(${expr(a.target)})`;
+      case 'op.sin':
+        if (readability.mathHelpers) return `scratch_sin(${expr(a.value)})`;
+        return `scratch_round(sin(PI * ${expr(a.value)} / 180.0) * 1.0e10) / 1.0e10`;
+      case 'op.cos':
+        if (readability.mathHelpers) return `scratch_cos(${expr(a.value)})`;
+        return `scratch_round(cos(PI * ${expr(a.value)} / 180.0) * 1.0e10) / 1.0e10`;
+      case 'op.tan':
+        return `scratch_tan(${expr(a.value)})`;
+      case 'op.asin': case 'op.acos':
+        return `scratch_${op.slice(3)}(${expr(a.value)})`;
+      case 'op.atan':
+        return `(atan(${expr(a.value)}) * 180.0 / PI)`;
+      case 'op.ln':
+        return `log(${expr(a.value)})`;
+      case 'op.log':
+        return `(log(${expr(a.value)}) / log(10.0))`;
+      case 'op.e^':
+        return `exp(${expr(a.value)})`;
+      case 'op.10^':
+        return `pow(10.0, ${expr(a.value)})`;
+      case 'op.letterOf':
+        return `letter_of(${expr(a.letter.opcode==='cast.toInteger'?a.letter.inputs.target:a.letter)}, ${expr(a.string)})`;
+      case 'list.contents':
+        return `list_contents(${ref(a.list)})`;
+      case 'sensing.year': case 'sensing.month': case 'sensing.date':
+      case 'sensing.dayofweek': case 'sensing.hour': case 'sensing.minute': case 'sensing.second':
+        return `calendar_value(${literal(op.slice(8))})`;
+      case 'sensing.daysSince2000':
+        return 'clock.days_since_2000()';
+      case 'compat':
+        if (a.opcode === 'sound_volume') return 'sound_volume';
+        if (['sensing_userid','motion_xscroll','motion_yscroll'].includes(a.opcode)) return 'null'; // pinned TW primitives return undefined
+        if (a.opcode === 'event_whengreaterthan') {
+          const menu = a.fields.WHENGREATERTHANMENU;
+          const threshold = expr(a.inputs.VALUE);
+          if (menu === 'TIMER') return `(clock.timer_value() > number(${threshold}))`;
+          if (menu === 'LOUDNESS') return error(a.opcode, 'Microphone loudness input not implemented');
+        }
+        return error(a.opcode || op);
+      case 'cast.toColor': return `Collision.rgb(${expr(a.target)})`;
+      case 'sensing.touching': return `Collision.touching_object(self, ${expr(a.object)})`;
+      case 'sensing.touchingColor': return `Collision.touching_color(self, ${expr(a.color)})`;
+      case 'sensing.colorTouchingColor': return `Collision.touching_color(self, ${expr(a.target)}, ${expr(a.mask)})`;
+      case 'sensing.distance':
+        return `distance_to_target(${expr(a.target)})`;
+      case 'sensing.of.backdropNumber': return 'float(stage.costume + 1)';
+      case 'sensing.of.backdropName': return 'stage.outfits[stage.costume][4]';
+      case 'sensing.of':
+      case 'sensing.of.var':
+      case 'sensing.of.volume':
+        return `read_of(${expr(a.object)}, ${literal(a.property)})`;
+      case 'sensing.of.x': case 'sensing.of.y':
+      case 'sensing.of.direction': case 'sensing.of.size':
+      case 'sensing.of.costumeNumber': case 'sensing.of.costumeName': {
+        const prop={'sensing.of.x':'x position','sensing.of.y':'y position','sensing.of.direction':'direction',
+          'sensing.of.size':'size','sensing.of.costumeNumber':'costume #','sensing.of.costumeName':'costume name'}[op];
+        return `read_of(${expr(a.object)}, ${literal(prop)})`;
+      }
+      case 'op.random':
+        return `scratch_random(${expr(a.low)}, ${expr(a.high)}, ${a.useInts}, ${a.useFloats})`;
+      case 'op.mod':
+        return `scratch_mod(${expr(a.left)}, ${expr(a.right)})`;
+      case 'op.not':
+        return `(not (${expr(a.operand)}))`;
+      case 'op.length':
+        return `float(utf16_length(${expr(a.string)}))`;
+      case 'op.contains':
+        return `(${expr(a.contains)}.to_lower() in ${expr(a.string)}.to_lower())`;
+      case 'list.get':
+        return `list_get(${ref(a.list)}, ${expr(a.index)})`;
+      case 'list.length':
+        return `float(${ref(a.list)}.size())`;
+      case 'list.indexOf':
+        return `float(list_find(${ref(a.list)}, ${expr(a.item)}))`;
+      case 'list.contains':
+        return `(list_find(${ref(a.list)}, ${expr(a.item)}) > 0)`;
+      case 'motion.x':
+        return 'limit_precision(scratch_x)';
+      case 'motion.y':
+        return 'limit_precision(scratch_y)';
+      case 'motion.direction':
+        return 'heading';
+      case 'mouse.x':
+        return 'clock.mouse_scratch.x';
+      case 'mouse.y':
+        return 'clock.mouse_scratch.y';
+      case 'mouse.down':
+        return 'clock.mouse_down_state';
+      case 'keyboard.pressed': {
+        let n=a.key;
+        if(n?.opcode==='cast.toString')n=n.inputs.target;
+        const key=n?.opcode==='constant'&&typeof n.inputs.value==='string'?n.inputs.value.toLowerCase():null;
+        const action=inputs?.get(key)?.action;
+        if(action)return `clock.action_pressed(${literal(action)}, ${literal(key)})`;
+        return 'key_pressed(' + expr(a.key) + ')';
+      }
+      case 'timer.get':
+        return 'clock.timer_value()';
+      case 'looks.size':
+        return 'scratch_round(size_percent)';
+      case 'looks.costumeNumber':
+        return 'float(costume + 1)';
+      case 'looks.backdropNumber':
+        return 'float(stage.costume + 1)';
+      case 'looks.costumeName':
+        return 'outfits[costume][4]';
+      case 'looks.backdropName':
+        return 'stage.outfits[stage.costume][4]';
+      default:
+        return error(a.opcode || op);
+    }
+  }
+  function stack(blocks, depth = 1) {
+    const yieldCode = scheduled ? 'await clock.yield_thread(_ctx)' : 'await clock.tick';
+    const indent = '    '.repeat(depth);
+    const emit = (s) => lines.push(indent + s);
+    if (!blocks.length) emit('pass');
+    for (const b of blocks) {
+      exprEmit = emit;
+      current = b.blockId;
+      if (readability.sourceMap && current != null) metadata.blocks.push({id:current,owner:owner.variant||owner.id,line:lines.length+1});
+      const a = b.inputs;
+      switch (b.opcode) {
+        case 'control.if':
+          emit(`if ${readability.formatData?statementExpr(expr(a.condition)):expr(a.condition)}:`);
+          stack(a.whenTrue.blocks, depth + 1);
+          if (a.whenFalse.blocks.length) {
+            emit('else:');
+            stack(a.whenFalse.blocks, depth + 1);
+          }
+          break;
+        case 'control.repeat':
+        case 'control.while': {
+          if (b.opcode === 'control.repeat') {
+            const n = a.times;
+            const direct = profile.literalRepeat && n.opcode === 'constant' &&
+              (n.type & ~InputType.NUMBER_WHOLE) === 0 && Number.isSafeInteger(n.inputs.value);
+            const count = direct ? String(n.inputs.value) : `int(scratch_round(${expr(n)}))`;
+            emit(`for _i${depth} in range(${count}):`);
+          } else {
+            if (!scheduled && (!b.yields || a.warpTimer))
+              error(b.opcode, 'Unbounded warp loop needs a scheduler budget');
+            if (containsReporter(a.condition)) {
+              emit('while true:');
+              exprEmit = s => emit('    '+s);
+              const condition=expr(a.condition);
+              exprEmit(`if not (${condition}): break`);
+              exprEmit=emit;
+            } else emit(`while ${readability.formatData?statementExpr(expr(a.condition)):expr(a.condition)}:`);
+          }
+          if (scheduled && owner.warp && !a.warpTimer) emit('    if not clock.consume_fuel(_ctx): '+finish());
+          stack(a.do.blocks, depth + 1);
+          if (scheduled && owner.warp && a.warpTimer) {
+            emit('    if clock.warp_stuck():');
+            emit('        '+yieldCode);
+            emit('        if _ctx.stopped: '+finish());
+          } else if (scheduled ? !owner.warp : b.yields) {
+            emit('    '+yieldCode);
+            if (scheduled) emit('    if _ctx.stopped: '+finish());
+          }
+          break;
+        }
+        case 'control.for': {
+          const loop = name('loop_', 'index');
+          emit(`var ${loop} := 0`);
+          if (containsReporter(a.count)) {
+            emit('while true:');
+            exprEmit=s=>emit('    '+s);
+            const limit=expr(a.count);
+            exprEmit(`if not (${loop} < ${limit}): break`);
+            exprEmit=emit;
+          } else emit(`while ${loop} < ${expr(a.count)}:`);
+          emit(`    ${loop} += 1`);
+          emit(`    ${ref(a.variable)} = float(${loop})`);
+          if (!b.yields) emit('    if not clock.consume_fuel(_ctx): '+finish());
+          stack(a.do.blocks,depth+1);
+          if (b.yields) { emit('    '+yieldCode); emit('    if _ctx.stopped: '+finish()); }
+          break;
+        }
+        case 'control.wait':
+          emit(scheduled ? `await clock.wait_thread_seconds(_ctx, ${expr(a.seconds)}, ${owner.warp})` : `await clock.wait_seconds(${expr(a.seconds)})`);
+          if (scheduled) emit('if _ctx.stopped: '+finish());
+          break;
+        case 'control.waitUntil':
+          if (containsReporter(a.condition)) {
+            emit('while true:');
+            exprEmit=s=>emit('    '+s);
+            const condition=expr(a.condition);
+            exprEmit(`if ${condition}: break`);
+            exprEmit=emit;
+          } else if(readability.collapseCasts && a.condition.opcode==='op.not')emit(`while ${expr(a.condition.inputs.operand)}:`);
+          else emit(`while not (${expr(a.condition)}):`);
+          emit('    '+yieldCode);
+          if (scheduled) emit('    if _ctx.stopped: '+finish());
+          break;
+        case 'control.stopScript':
+          // TurboWarp stop-this-script normally returns from a custom
+          // command (not its calling script). At a hat it retires the thread.
+          emit(finish());
+          break;
+        case 'control.stopAll':
+          emit('clock.stop_all(_ctx)');
+          emit(finish());
+          break;
+        case 'control.stopOthers':
+          emit('clock.stop_others(self, _ctx)');
+          break;
+        case 'event.broadcast':
+        case 'event.broadcastAndWait': {
+          const wait=b.opcode==='event.broadcastAndWait';
+          let n=a.broadcast;
+          if(n.opcode==='cast.toString')n=n.inputs.target;
+          const signal=n.opcode==='constant'&&typeof n.inputs.value==='string'?broadcasts?.get(n.inputs.value.toLowerCase()):null;
+          if(signal){
+            if(wait){
+              const jobs=name('jobs_',signal);
+              emit(`var ${jobs}: Array = []`);
+              emit(`clock.events.${signal}.emit(${jobs})`);
+              emit(`await clock.wait_threads(_ctx, ${jobs})`);
+            }else emit(`clock.events.${signal}.emit([])`);
+          }else{
+            const sender=broadcasts?'clock.events.send':'clock.broadcast_message';
+            const call=`${sender}(${expr(a.broadcast)})`;
+            emit(wait?`await clock.wait_threads(_ctx, ${call})`:call);
+          }
+          if(wait)emit('if _ctx.stopped: '+finish());
+          break;
+        }
+        case 'control.createClone':
+          emit(`clock.create_clone(self,${expr(a.target)})`);
+          break;
+        case 'control.deleteClone':
+          emit('if is_clone:');
+          emit('    clock.remove_clone(self, _ctx)');
+          emit('    '+finish());
+          break;
+        case 'procedures.call':
+          emit(procCall(a,false));
+          if(context(a.variant)) emit('if _ctx.stopped: '+finish());
+          break;
+        case 'procedures.return':
+          if(owner.variant) emit('return '+expr(a.value));
+          else emit(finish());
+          break;
+        case 'noop':
+          emit('pass');
+          break;
+        case 'var.show': case 'var.hide':
+        case 'list.show': case 'list.hide':
+          emit(`clock.set_monitor_visibility(${literal((a.variable || a.list).id)}, ${b.opcode.endsWith('.show')})`);
+          break;
+        case 'control.counterClear':
+          emit('clock.counter = 0');
+          break;
+        case 'control.counterIncr':
+          emit('clock.counter += 1');
+          break;
+        case 'var.set': {
+          const value=a.value;
+          const left=value.inputs?.left;
+          const read=left?.opcode==='cast.toNumber'?left.inputs.target:left;
+          const sign={'op.add':'+','op.subtract':'-','op.multiply':'*','op.divide':'/'}[value.opcode];
+          const selfRead=sign && read?.opcode==='var.get' && read.inputs.variable.id===a.variable.id && read.inputs.variable.scope===a.variable.scope && !containsReporter(value.inputs.right);
+          const directTrial=operators.mode==='trial'&&operatorMap&&operators.proven.has(operatorMap.nodes.get(value));
+          if(selfRead && directTrial && !containsReporter(value)) {
+            explainReviewed(operatorMap.nodes.get(value));
+            const right=value.inputs.right;
+            emit(`${ref(a.variable)} ${sign}= ${statementExpr(expr(right.opcode==='cast.toNumber'?right.inputs.target:right))}`);
+          } else if(operators.mode==='off' && readability.collapseCasts && selfRead && types?.stable(t,a.variable)) {
+            emit(`${ref(a.variable)} ${sign}= ${statementExpr(expr(value.inputs.right))}`);
+          } else {
+            const generated=expr(value);
+            emit(`${ref(a.variable)} = ${readability.formatData?statementExpr(generated):generated}`);
+          }
+          break;
+        }
+        case 'list.add':
+          emit(`${ref(a.list)}.append(${expr(a.item)})`);
+          break;
+        case 'list.deleteAll':
+          emit(`${ref(a.list)}.clear()`);
+          break;
+        case 'list.delete':
+          emit(`list_delete(${ref(a.list)}, ${expr(a.index)})`);
+          break;
+        case 'list.instert':
+          emit(`list_insert(${ref(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
+          break;
+        case 'list.replace':
+          emit(`list_replace(${ref(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
+          break;
+        case 'motion.changeX':
+          emit(`scratch_x += ${expr(a.dx)}`);
+          break;
+        case 'motion.changeY':
+          emit(`scratch_y += ${expr(a.dy)}`);
+          break;
+        case 'motion.setXY':
+        case 'motion.setX':
+        case 'motion.setY':
+          if (a.x && a.y) emit(`set_xy(${expr(a.x)}, ${expr(a.y)})`);
+          else if (a.x) emit(`scratch_x = ${expr(a.x)}`);
+          else emit(`scratch_y = ${expr(a.y)}`);
+          break;
+        case 'motion.step':
+          emit(`move_steps(${expr(a.steps)})`);
+          break;
+        case 'motion.setDirection':
+          emit(`turn_to(${expr(a.direction)})`);
+          break;
+        case 'motion.ifOnEdgeBounce':
+          emit('bounce_at_edge()');
+          break;
+        case 'looks.forwardLayers':
+        case 'looks.backwardLayers':
+          emit(`clock.move_layers(self, ${b.opcode==='looks.backwardLayers'?'-':''}${expr(a.layers)})`);
+          break;
+        case 'looks.switchBackdrop':
+          emit(`clock.switch_backdrop(${expr(a.backdrop)})`);
+          break;
+        case 'looks.nextBackdrop':
+          emit('clock.switch_backdrop("next backdrop")');
+          break;
+        case 'looks.goToFront':
+        case 'looks.goToBack':
+          emit(`clock.move_layer(self, ${b.opcode === 'looks.goToFront'})`);
+          break;
+        case 'compat': {
+          // Explicitly lower selected TW compatibility nodes; never execute JS.
+          const inputs = a.inputs;
+          if (a.opcode === 'motion_goto') emit(`go_to_target(${expr(inputs.TO)})`);
+          else if (a.opcode === 'motion_pointtowards')
+            emit(`point_towards(${expr(inputs.TOWARDS)})`);
+          else if (a.opcode === 'motion_glidesecstoxy' || a.opcode === 'motion_glideto') {
+            const destination = a.opcode === 'motion_glideto' ? `target_position(${expr(inputs.TO)})` : `Vector2(number(${expr(inputs.X)}), number(${expr(inputs.Y)}))`;
+            emit(`await clock.glide_thread(_ctx, number(${expr(inputs.SECS)}), ${destination})`);
+            emit('if _ctx.stopped: '+finish());
+          }
+          else if (['motion_scroll_right','motion_scroll_up','motion_align_scene','looks_setstretchto','looks_changestretchby','looks_hideallsprites'].includes(a.opcode)) {
+            // These specific obsolete primitives are no-ops in the pinned VM;
+            // their inputs are still evaluated for side effects.
+            for(const item of Object.values(inputs)) freeze(expr(item));
+            emit('pass');
+          }
+          else if (a.opcode === 'sound_stopallsounds') emit('clock.stop_all_audio()');
+          else if (a.opcode === 'sound_cleareffects') emit('clear_sound_effects()');
+          else if (a.opcode === 'sound_seteffectto' || a.opcode === 'sound_changeeffectby') {
+            emit(`set_sound_effect(${literal(a.fields.EFFECT.toLowerCase())}, number(${expr(inputs.VALUE)}), ${a.opcode === 'sound_changeeffectby'})`);
+            emit('if clock.misc_limits:');
+            emit('    await clock.wait_thread_seconds(_ctx, 0.0, false)');
+            emit('    if _ctx.stopped: '+finish());
+            emit('else: clock.mark_redraw(true)');
+          }
+          else if (a.opcode === 'sound_setvolumeto' || a.opcode === 'sound_changevolumeby') {
+            emit(`set_sound_volume(number(${expr(inputs.VOLUME)}), ${a.opcode === 'sound_changevolumeby'})`);
+            emit('if clock.misc_limits:');
+            emit('    await clock.wait_thread_seconds(_ctx, 0.0, false)');
+            emit('    if _ctx.stopped: '+finish());
+            emit('else: clock.mark_redraw(true)');
+          }
+          else if (a.opcode === 'looks_sayforsecs' || a.opcode === 'looks_thinkforsecs') {
+            const token = name('bubble_', 'usage');
+            const kind = a.opcode === 'looks_thinkforsecs' ? 'think' : 'say';
+            emit(`var ${token} := say_message(${expr(inputs.MESSAGE)}, ${literal(kind)})`);
+            emit(`await clock.wait_thread_seconds(_ctx, number(${expr(inputs.SECS)}), false)`);
+            emit('if _ctx.stopped: '+finish());
+            emit(`clear_speech(${token})`);
+          }
+          else if (a.opcode === 'sensing_askandwait') {
+            emit(`await clock.ask_thread(_ctx, text_of(${expr(inputs.QUESTION)}))`);
+            emit('if _ctx.stopped: '+finish());
+          }
+          else if (a.opcode === 'looks_switchbackdroptoandwait') {
+            if (scheduled) {
+              emit(`await clock.wait_threads(_ctx, clock.switch_backdrop(${expr(inputs.BACKDROP)}))`);
+              emit('if _ctx.stopped: '+finish());
+            } else error(a.opcode);
+          }
+          else if (a.opcode === 'sound_play' || a.opcode === 'sound_playuntildone') {
+            const wait = a.opcode === 'sound_playuntildone';
+            emit(`${wait ? 'await ' : ''}play_sound(${expr(inputs.SOUND_MENU)}, ${wait}${scheduled?', _ctx':''})`);
+            if (scheduled && wait) emit('if _ctx.stopped: '+finish());
+          }
+          else error(a.opcode, 'Unsupported TW compatibility operation');
+          break;
+        }
+        case 'motion.setRotationStyle':
+          emit(`style = ${literal(a.style)}`);
+          break;
+        case 'timer.reset':
+          emit('clock.timer_start = clock.frame');
+          break;
+        case 'looks.setEffect':
+        case 'looks.changeEffect':
+          emit(
+            `set_effect(${literal(a.effect)}, ${expr(a.value)}, ${b.opcode === 'looks.changeEffect'})`,
+          );
+          break;
+        case 'looks.clearEffects':
+          emit('clear_effects()');
+          break;
+        case 'pen.clear':
+          emit('pen_clear()');
+          break;
+        case 'pen.down':
+          emit('pen_down()');
+          break;
+        case 'pen.up':
+          emit('pen_up()');
+          break;
+        case 'pen.setSize':
+        case 'pen.changeSize':
+          emit(`pen_size(${expr(a.size)}, ${b.opcode === 'pen.changeSize'})`);
+          break;
+        case 'pen.setColor':
+          emit(`pen_color(${expr(a.color)})`);
+          break;
+        case 'pen.setParam':
+        case 'pen.changeParam':
+          emit(`pen_param(${expr(a.param)}, ${expr(a.value)}, ${b.opcode === 'pen.changeParam'})`);
+          break;
+        case 'pen.legacyChangeHue':
+        case 'pen_setPenHueToNumber':
+          emit(`pen_legacy(${expr(a.hue)}, true, ${b.opcode === 'pen.legacyChangeHue'})`);
+          break;
+        case 'pen.legacyChangeShade':
+        case 'pen.legacySetShade':
+          emit(`pen_legacy(${expr(a.shade)}, false, ${b.opcode === 'pen.legacyChangeShade'})`);
+          break;
+        case 'pen.stamp':
+          emit('pen_stamp()');
+          break;
+        case 'looks.say': case 'looks.think':
+          emit('say_message(' + expr(a.message) + ', ' + literal(b.opcode.slice(6)) + ')');
+          break;
+        case 'looks.show':
+          emit('set_sprite_visible(true)');
+          break;
+        case 'looks.hide':
+          emit('set_sprite_visible(false)');
+          break;
+        case 'looks.setSize':
+          emit(`set_sprite_size(${expr(a.size)})`);
+          break;
+        case 'looks.changeSize':
+          emit(`set_sprite_size(size_percent+${expr(a.size)})`);
+          break;
+        case 'looks.nextCostume':
+          emit('costume = (costume + 1) % outfits.size()');
+          break;
+        case 'looks.switchCostume':
+          emit(`switch_costume(${expr(a.costume)})`);
+          break;
+        default:
+          error(a.opcode || b.opcode);
+      }
+    }
+  }
+
+  if (readability.sourceMap) lines.push('# Scratch variables (original scope and declaration order)');
+  for (const v of t.vars) {
+    const head = `var ${locals.get(v.id)}: ${v.type === 'list' ? 'Array' : (readability.typedState && types?.numericOwn(t,v.id)?'float':'Variant')} = `;
+    if (readability.formatData && Array.isArray(v.value) && literal(v.value).length > 100) {
+      lines.push(head+'[', ...v.value.map(x=>'    '+literal(x)+','), ']');
+    } else lines.push(head+literal(v.value));
+  }
+  const outfits = t.costumes.map(
+    (c, i) =>
+      `[preload("res://${c.file}"), ${literal(c.rotationCenterX ?? 0)}, ${literal(c.rotationCenterY ?? 0)}, ${literal(c.bitmapResolution || 1)}, ${literal(c.name)}, ${c.dataFormat.toLowerCase()==='svg'}]`,
+  );
+  lines.push(
+    '',
+    'func initialize() -> void:',
+    `    scratch_name = ${literal(t.name)}`,
+    `    setup(${[t.x, t.y, t.direction, t.size, t.rotationStyle || 'all around', t.visible].map(literal).join(', ')}, ${readability.nativeAssetResources?'scratch_assets.costume_entries()':readability.splitAssets?'Assets.costumes()':'['+outfits.join(', ')+']'}, ${t.currentCostume})`,
+  );
+  if (t.sounds?.length) {
+    lines.push(
+      `    audio_library = ${readability.nativeAssetResources?'scratch_assets.sound_entries()':readability.splitAssets?'Assets.sounds()':'['+t.sounds.map(s => `[${literal(s.name)}, preload("res://${s.file}")]`).join(', ')+']'}`,
+    );
+  }
+  lines.push(`    sound_volume = ${literal(t.volume ?? 100)}`);
+  const glueStart = lines.length;
+  lines.push('', 'func scalar_by_name(label: String) -> Variant:');
+  for (const v of t.vars.filter(v=>v.type===''))
+    lines.push(`    if label == ${literal(v.name)}: return ${locals.get(v.id)}`);
+  lines.push('    return stage.scalar_by_name(label)' .replace('stage.scalar_by_name(label)',t.stage?'0.0':'stage.scalar_by_name(label)'),'');
+  lines.push('', 'func monitor_value(id: String) -> Variant:');
+  for (const v of t.vars)
+    lines.push(`    if id == ${literal(v.id)}: return ${locals.get(v.id)}`);
+  lines.push('    return null', '');
+  lines.push('func monitor_name(id: String) -> String:');
+  for (const v of t.vars)
+    lines.push(`    if id == ${literal(v.id)}: return ${literal(v.name)}`);
+  lines.push('    return ""', '');
+  const vars = t.vars.map((v) => quote(v.id) + ': ' + locals.get(v.id));
+  lines.push(
+    '',
+    'func snapshot() -> Dictionary:',
+    ...(readability.formatData ? ['    return {','        "x": scratch_x,','        "y": scratch_y,','        "variables": {',...vars.map(x=>'            '+x+','),'        },','    }'] : [`    return {"x": scratch_x, "y": scratch_y, "variables": {${vars.join(', ')}}}`]),
+  );
+  if (probe) {
+    lines.push(
+      '',
+      'func restore_snapshot(state: Dictionary) -> void:',
+      '    scratch_x = state["x"]',
+      '    scratch_y = state["y"]',
+    );
+    for (const v of t.vars) {
+      const value = 'state["variables"][' + quote(v.id) + ']';
+      lines.push(
+        '    ' +
+          locals.get(v.id) +
+          ' = ' +
+          (v.type === 'list' ? value + '.duplicate(true)' : value),
+      );
+    }
+    lines.push('', 'func invoke_procedure(variant: String, args: Array) -> void:');
+    for (const p of procs.values()) {
+      if (p.yields) continue;
+      lines.push(
+        '    if variant == ' + quote(p.variant) + ':',
+        '        ' + p.fn + '(' + [...(context(p.variant)?['null']:[]), ...p.args.map((_, i) => 'args[' + i + ']')].join(', ') + ')',
+        '        return',
+      );
+    }
+    lines.push('    push_error("Unknown synchronous procedure: " + variant)');
+  }
+  const monitorGlue = readability.formatData ? lines.splice(glueStart) : [];
+  for (const s of [...t.scripts, ...procs.values()]) {
+    owner = s;
+    exprEmit = null;
+    current = s.id;
+    let fn = s.fn;
+    let edgePredicate = null;
+    if (!s.variant) {
+      if (s.event === 'event_whenflagclicked') {
+        fn = name('on_', 'green_flag');
+        flags.push([s.id,fn]);
+      } else if (s.event === 'event_whenkeypressed') {
+        fn = name('on_key_', s.key || 'any');
+        keyHats.push([s.key || 'any', s.id, fn]);
+      } else if (s.event === 'event_whenthisspriteclicked' || s.event === 'event_whenstageclicked') {
+        fn = name('on_', 'clicked');
+        clickHats.push([s.id,fn]);
+      } else if (scheduled && s.event === 'event_whenbroadcastreceived') {
+        fn = name('on_broadcast_', s.broadcast || 'message');
+        broadcastHats.push([s.broadcast || '',s.id,fn]);
+      } else if (scheduled && s.event === 'control_start_as_clone') {
+        fn = name('on_', 'clone');
+        cloneHats.push([s.id,fn]);
+      } else if (scheduled && s.event === 'event_whengreaterthan') {
+        fn = name('on_', 'edge');
+        const predicate = s.body[0];
+        if (predicate?.opcode !== 'hat.edge') error(s.event, 'Missing edge predicate');
+        else { edgePredicate=expr(predicate.inputs.condition); edgeHats.push([s.id,fn,edgePredicate]); }
+      } else if (scheduled && s.event === 'event_whenbackdropswitchesto') {
+        fn = name('on_backdrop_', s.backdrop || 'backdrop');
+        backdropHats.push([s.backdrop || '',s.id,fn]);
+      } else {
+        error(s.event, 'Unsupported entry point');
+        fn = name('on_', 'unsupported');
+      }
+    }
+    if (readability.sourceMap) {
+      const label=s.variant?s.name:(s.broadcast||s.key||s.backdrop||s.event);
+      lines.push('', '# '+(s.variant?'Procedure: ':'Event: ')+quote(label)+(s.warp?' (warp)':''));
+      metadata.functions.push({name:fn,source:s.id,variant:s.variant,event:s.event,line:lines.length+2,contextFree:free.has(s.variant),parameters:s.args});
+    }
+    const argName = symbols();
+    params = s.args.map((a,i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
+    lines.push(
+      '',
+      `func ${fn}(${[...(context(s.variant)?['_ctx']:[]),...params.map((p, i) => p + (numericArg(s.variant,i) ? ': float' : ': Variant'))].join(', ')}) -> ${s.variant && !commands.has(s.variant) ? 'Variant' : 'void'}:`,
+    );
+    const capture = (kind) =>
+      lines.push(
+        '    clock.capture(' +
+          [quote(kind), quote(s.variant || s.id), '[' + params.join(', ') + ']'].join(', ') +
+          ')',
+      );
+    if (probe && s.variant) capture('enter');
+    const kernel = kernels.get(s.variant);
+    if (kernel) {
+      const address = (slot) =>
+        slot.field
+          ? { x: 'scratch_x', y: 'scratch_y', direction: 'heading' }[slot.field]
+          : ref(slot.variable);
+      lines.push(
+        `    var _hot_result: Array = clock.hot_kernels.Execute(${kernel.id}, [${kernel.slots.map(address).join(', ')}], [${params.join(', ')}])`,
+        `    if _hot_result.size() == ${kernel.writes.length}:`,
+        ...kernel.writes.map((slot, i) => `        ${address(slot)} = _hot_result[${i}]`),
+        '        clock.hot_hits += 1',
+      );
+      if (probe) {
+        capture('exit');
+        lines[lines.length - 1] = '    ' + lines[lines.length - 1];
+      }
+      lines.push('        '+finish(), '    clock.hot_fallbacks += 1');
+    }
+    stack(s.event === 'event_whengreaterthan' && scheduled ? s.body.slice(1) : s.body);
+    if (probe) capture(s.variant ? 'exit' : 'done');
+    if (s.variant && !commands.has(s.variant)) lines.push('    return ""');
+  }
+  if (monitorGlue.length) lines.push('', '# Runtime variable lookup, monitors and snapshots', ...monitorGlue);
+  if (readability.sourceMap) lines.push('', '# Runtime event registration and clone plumbing');
+  const callHat = (site,fn,restart) => scheduled ?
+    `clock.enqueue(self, ${quote(site)}, ${broadcasts?fn:`Callable(self,${quote(fn)})`}, ${restart})` : `${fn}()`;
+  lines.push('', 'func green_flag() -> void:',
+    ...(flags.length ? flags.map(([site,fn])=>'    '+callHat(site,fn,true)) : ['    pass']), '');
+  lines.push('func key_hat(key: String) -> void:');
+  for (const [key,site,fn] of keyHats)
+    lines.push(`    if key == ${literal(key)} or ${literal(key)} == "any":`, '        '+callHat(site,fn,false));
+  if (!keyHats.length) lines.push('    pass');
+  lines.push('', 'func click_hat() -> void:',
+    ...(clickHats.length ? clickHats.map(([site,fn])=>'    '+callHat(site,fn,true)) : ['    pass']), '');
+  if (scheduled) {
+    for(const [kind,hats] of [['broadcast',broadcastHats],['backdrop',backdropHats]]){
+      lines.push(`func ${kind}_hat(message: String) -> Array:`,'    var jobs: Array = []');
+      for(const [match,site,fn] of hats)
+        lines.push(`    if message == ${literal(match.toLowerCase())}:`,
+          `        var job = ${callHat(site,fn,true)}`, '        if job != null: jobs.append(job)');
+      lines.push('    return jobs','');
+    }
+    lines.push('func poll_hats() -> void:');
+    for(const [site,fn,condition] of edgeHats){
+      lines.push(`    if not clock.is_site_active(self,${quote(site)}):`,
+        `        var rising: bool = ${condition}`,
+        `        if rising and not edge_states.get(${quote(site)},false):`,
+        '            '+callHat(site,fn,false),
+        `        edge_states[${quote(site)}] = rising`);
+    }
+    if(!edgeHats.length)lines.push('    pass');
+    lines.push('');
+    lines.push('func clone_hat() -> void:',
+      ...(cloneHats.length?cloneHats.map(([site,fn])=>'    '+callHat(site,fn,false)):['    pass']),'');
+    lines.push('func clone_from(other) -> void:','    copy_actor_state(other)');
+    for(const v of t.vars) {
+      const id=locals.get(v.id);
+      lines.push(`    ${id} = other.${id}${v.type==='list'?'.duplicate(true)':''}`);
+    }
+    lines.push('');
+  }
+  if(readability.sMathClass)for(let i=0;i<lines.length;i++)lines[i]=namespaceMath(lines[i]);
+  if(readability.wrapExpressions) {
+    const formatted=wrapLines(lines);
+    if(readability.sourceMap)for(const row of [...metadata.functions,...metadata.blocks])row.line=formatted.lineMap[row.line-1]??row.line;
+    if(operatorMap)for(const row of operatorMap.sites)if(row.line)row.line=formatted.lineMap[row.line-1]??row.line;
+    return formatted.lines.join('\n');
+  }
+  return lines.join('\n');
+}
+function assetSource(t) {
+  const lines=['extends RefCounted', '', 'const Actor = preload("res://compat/actor.gd")', '', 'static func exact_float(bits: String) -> float:', '    return Actor.exact_float(bits)', '', '# Costume entries: texture, center x/y, bitmap resolution, original name, SVG.','static func costumes() -> Array:', '    return ['];
+  for (const c of t.costumes) lines.push(`        [preload("res://${c.file}"), ${literal(c.rotationCenterX??0)}, ${literal(c.rotationCenterY??0)}, ${literal(c.bitmapResolution||1)}, ${literal(c.name)}, ${c.dataFormat.toLowerCase()==='svg'}],`);
+  lines.push('    ]','','# Original sound name and imported audio stream.','static func sounds() -> Array:', '    return [');
+  for(const sound of t.sounds) lines.push(`        [${literal(sound.name)}, preload("res://${sound.file}")],`);
+  lines.push('    ]','');
+  return lines.join('\n');
+}
+export { actor, assetSource, bindings, symbols };

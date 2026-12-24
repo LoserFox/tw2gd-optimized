@@ -1,0 +1,50 @@
+[
+  {
+    "backend": "TurboWarp compiled JS",
+    "microseconds": [
+      1324.670000000026,
+      599.1869999999722,
+      666.5859999999952,
+      685.8850000000416,
+      596.7129999999656
+    ],
+    "median": 666.5859999999952,
+    "score": 12000000
+  },
+  {
+    "backend": "GDScript-compatible",
+    "microseconds": [
+      322953,
+      378166,
+      331912,
+      357873,
+      419605
+    ],
+    "median": 357873,
+    "score": 12000000
+  },
+  {
+    "backend": "GDScript-native-trial",
+    "microseconds": [
+      66386,
+      66719,
+      67420,
+      67046,
+      64743
+    ],
+    "median": 66719,
+    "score": 12000000
+  },
+  {
+    "backend": "CSharp-hotspot",
+    "microseconds": [
+      11583,
+      12438,
+      9903,
+      11065,
+      10856
+    ],
+    "median": 11065,
+    "score": 12000000
+  }
+]

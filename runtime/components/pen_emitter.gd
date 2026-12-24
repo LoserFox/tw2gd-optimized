@@ -1,0 +1,132 @@
+extends Node
+# Optional Pen drawing component mounted as "Pen" on actors that use pen.* blocks.
+# Owns pen state and HSV double-precision color arithmetic, forwarding strokes
+# and stamps to the stage's batched PenCanvas.
+
+const sMath = preload("res://compat/s_math.gd")
+
+var pen_is_down := false
+var pen_diameter := 1.0
+var pen_params := {"color": 66.66, "saturation": 100.0, "brightness": 100.0, "transparency": 0.0}
+var pen_shade := 50.0
+var pen_ink := Color.BLUE
+
+# Keep color arithmetic in scalar doubles until quantization. Godot Color's
+# float32 channels otherwise accumulate hue drift across legacy changes.
+static func hsv_bytes(hue: float, saturation: float, value: float) -> Array:
+	var h := hue
+	if h < 0.0 or h >= 360.0:
+		h = fposmod(h, 360.0)
+	var sector := floori(h / 60.0)
+	var f := h / 60.0 - sector
+	var p := value * (1.0 - saturation)
+	var q := value * (1.0 - saturation * f)
+	var t := value * (1.0 - saturation * (1.0 - f))
+	var combinations := [[value, t, p], [q, value, p], [p, value, t], [p, q, value], [t, p, value], [value, p, q]]
+	var rgb: Array = combinations[posmod(sector, 6)]
+	return [floori(rgb[0] * 255.0), floori(rgb[1] * 255.0), floori(rgb[2] * 255.0)]
+
+func set_hsv_from_bytes(rgb: Array) -> void:
+	var r: float = rgb[0] / 255.0
+	var g: float = rgb[1] / 255.0
+	var b: float = rgb[2] / 255.0
+	var lo := minf(minf(r, g), b)
+	var hi := maxf(maxf(r, g), b)
+	var hue := 0.0
+	var saturation := 0.0
+	if lo != hi:
+		var offset := 3.0 if r == lo else (5.0 if g == lo else 1.0)
+		var difference := g - b if r == lo else (b - r if g == lo else r - g)
+		hue = (offset - difference / (hi - lo)) * 60.0
+		if hue == 360.0:
+			hue = 0.0
+		saturation = (hi - lo) / hi
+	pen_params.color = 100.0 * hue / 360.0
+	pen_params.saturation = 100.0 * saturation
+	pen_params.brightness = 100.0 * hi
+
+func update_pen_color() -> void:
+	var rgb := hsv_bytes(
+		float(pen_params.color) * 360.0 / 100.0,
+		float(pen_params.saturation) / 100.0,
+		float(pen_params.brightness) / 100.0
+	)
+	pen_ink = Color(
+		rgb[0] / 255.0,
+		rgb[1] / 255.0,
+		rgb[2] / 255.0,
+		1.0 - float(pen_params.transparency) / 100.0
+	)
+
+func move(actor, previous: Vector2) -> void:
+	if actor.clock and actor.visible:
+		actor.clock.mark_redraw()
+	if pen_is_down:
+		actor.clock.mark_redraw(true)
+		actor.clock.get_pen().stroke(previous * Vector2(1, -1), Vector2(actor.scratch_x, -actor.scratch_y), pen_diameter, pen_ink)
+
+func down(actor) -> void:
+	pen_is_down = true
+	move(actor, Vector2(actor.scratch_x, actor.scratch_y))
+
+func up() -> void:
+	pen_is_down = false
+
+func clear(actor) -> void:
+	actor.clock.get_pen().clear_ink()
+	actor.clock.mark_redraw(true)
+
+func set_diameter(value: float, relative := false) -> void:
+	pen_diameter = clampf(value + (pen_diameter if relative else 0.0), 1.0, 1200.0)
+
+func set_param(param: String, value: float, relative := false) -> void:
+	if not pen_params.has(param):
+		return
+	var amount: float = value + (float(pen_params[param]) if relative else 0.0)
+	pen_params[param] = fposmod(amount, 101.0) if param == "color" else clampf(amount, 0.0, 100.0)
+	update_pen_color()
+
+func set_color(value: Variant) -> void:
+	var rgb: Array
+	if value is String and value.begins_with("#"):
+		var color := Color.from_string(value, Color.BLACK)
+		rgb = [roundi(color.r * 255.0), roundi(color.g * 255.0), roundi(color.b * 255.0)]
+		pen_params.transparency = 0.0
+	else:
+		var bits := int(sMath.number(value)) & 0xffffffff
+		var alpha := (bits >> 24) & 255
+		rgb = [(bits >> 16) & 255, (bits >> 8) & 255, bits & 255]
+		pen_params.transparency = 100.0 * (1.0 - float(alpha if alpha > 0 else 255) / 255.0)
+	set_hsv_from_bytes(rgb)
+	pen_shade = float(pen_params.brightness) / 2.0
+	update_pen_color()
+
+func set_legacy(value: float, hue: bool, relative: bool) -> void:
+	if hue:
+		set_param("color", value / 2.0, relative)
+		if not relative:
+			pen_params.transparency = 0.0
+	else:
+		pen_shade = fposmod(value + (pen_shade if relative else 0.0), 200.0)
+	var shade := pen_shade if pen_shade <= 100.0 else 200.0 - pen_shade
+	var rgb := hsv_bytes(float(pen_params.color) * 360.0 / 100.0, 1.0, 1.0)
+	for i in range(3):
+		if shade < 50.0:
+			rgb[i] = rgb[i] * ((10.0 + shade) / 60.0)
+		else:
+			var fraction := (shade - 50.0) / 60.0
+			rgb[i] = (1.0 - fraction) * rgb[i] + fraction * 255.0
+	set_hsv_from_bytes(rgb)
+	update_pen_color()
+
+func stamp(actor) -> void:
+	actor.refresh()
+	actor.clock.get_pen().stamp(actor)
+	actor.clock.mark_redraw(true)
+
+func copy_from(other) -> void:
+	pen_params = other.pen_params.duplicate(true)
+	pen_ink = other.pen_ink
+	pen_diameter = other.pen_diameter
+	pen_shade = other.pen_shade
+	pen_is_down = other.pen_is_down

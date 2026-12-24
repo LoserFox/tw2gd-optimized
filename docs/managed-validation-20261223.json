@@ -1,0 +1,22 @@
+{
+  "format": "tw2gd/managed-report-1",
+  "source": "db7cd65085dd282f09da4426ad21802fa2f794e6e05a9238221792f1d41c1705",
+  "steps": 21,
+  "observations": 64,
+  "closures": 21,
+  "results": [
+    {
+      "name": "gdscript",
+      "kernels": 0,
+      "status": "match"
+    },
+    {
+      "name": "csharp-hotspots",
+      "kernels": 1,
+      "hits": 20,
+      "fallbacks": 1,
+      "status": "match"
+    }
+  ],
+  "selected": "csharp-hotspots"
+}

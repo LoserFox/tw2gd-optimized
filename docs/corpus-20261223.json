@@ -1,0 +1,145 @@
+[
+  {
+    "id": 10015857,
+    "name": "Paint with Gobo",
+    "sha256": "086cc6d74635e962f51a70ce2aa0b884c0b66b3a95babba22f1bbbe53d829d14",
+    "status": "booted",
+    "frames": 41,
+    "penCommands": 42
+  },
+  {
+    "id": 11641125,
+    "name": "Spiral Maker",
+    "sha256": "f3f0c685e750295b1d8f39c74ed1d9c1a3f6090124676b959e5d1bf91a674f6a",
+    "status": "booted",
+    "frames": 41,
+    "penCommands": 1,
+    "spiral": {
+      "referenceCommands": 201,
+      "godotCommands": 201,
+      "match": true,
+      "firstMismatch": null
+    }
+  },
+  {
+    "id": 11829803,
+    "name": "Wizard Spells",
+    "sha256": "81352c5b0c6f9d4d0571f7ab9d358d940a0c63d11328bcc6f93c2b24227b5667",
+    "status": "booted",
+    "frames": 41,
+    "penCommands": 0,
+    "wizard": {
+      "expected": [
+        {
+          "color": 25,
+          "fisheye": 0,
+          "whirl": 0,
+          "pixelate": 0,
+          "mosaic": 0,
+          "brightness": 0,
+          "ghost": 0
+        },
+        {
+          "color": 25,
+          "fisheye": 0,
+          "whirl": 0,
+          "pixelate": 0,
+          "mosaic": 10,
+          "brightness": 0,
+          "ghost": 0
+        },
+        {
+          "color": 25,
+          "fisheye": 0,
+          "whirl": 0,
+          "pixelate": 0,
+          "mosaic": 10,
+          "brightness": 0,
+          "ghost": 25
+        },
+        {
+          "color": 0,
+          "fisheye": 0,
+          "whirl": 0,
+          "pixelate": 0,
+          "mosaic": 0,
+          "brightness": 0,
+          "ghost": 0
+        }
+      ],
+      "actual": [
+        {
+          "brightness": 0,
+          "color": 25,
+          "fisheye": 0,
+          "ghost": 0,
+          "mosaic": 0,
+          "pixelate": 0,
+          "whirl": 0
+        },
+        {
+          "brightness": 0,
+          "color": 25,
+          "fisheye": 0,
+          "ghost": 0,
+          "mosaic": 10,
+          "pixelate": 0,
+          "whirl": 0
+        },
+        {
+          "brightness": 0,
+          "color": 25,
+          "fisheye": 0,
+          "ghost": 25,
+          "mosaic": 10,
+          "pixelate": 0,
+          "whirl": 0
+        },
+        {
+          "brightness": 0,
+          "color": 0,
+          "fisheye": 0,
+          "ghost": 0,
+          "mosaic": 0,
+          "pixelate": 0,
+          "whirl": 0
+        }
+      ],
+      "match": true
+    }
+  },
+  {
+    "id": 10015059,
+    "name": "Animate the Crab",
+    "sha256": "b89ca0133cea922652922c5a72527e0990e0361f2942c9d20b5c105f92690f13",
+    "status": "booted",
+    "frames": 41,
+    "penCommands": 0
+  },
+  {
+    "id": 10128515,
+    "name": "Pong Starter",
+    "sha256": "ff2f18d7b58042312777fac3fc8ce48289ae6b6f91194599832f65f44accbf61",
+    "status": "unsupported",
+    "diagnostics": [
+      {
+        "target": "Ball",
+        "block": "2,aLIY.OGEi27IHc!R%]",
+        "opcode": "sensing.touching",
+        "reason": "Unsupported TurboWarp IR"
+      },
+      {
+        "target": "Ball",
+        "block": "b%x3wh{z7bBf2JMW0?Tv",
+        "opcode": "sensing.touchingColor",
+        "reason": "Unsupported TurboWarp IR"
+      },
+      {
+        "target": "Ball",
+        "block": "C=pgNdU{lw|`0oH|1fA+",
+        "opcode": "control.stopAll",
+        "reason": "Unsupported TurboWarp IR"
+      }
+    ]
+  }
+]
