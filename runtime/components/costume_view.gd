@@ -13,6 +13,8 @@ var _cached_costume_index := -1
 var _cached_texture: Texture2D
 var _sparse_size := Vector2i.ZERO
 var _trim_rect := Vector4i(0, 0, 0, 0)
+var _material_dirty := false
+var _effects_zero := true
 static var _axes := {}
 
 static func _axis(length: int, vertical: bool) -> Texture2D:
@@ -72,12 +74,21 @@ func apply_costume(actor, outfit: Array, costume_index: int) -> void:
 	if sparse != _sparse_size or trim != _trim_rect:
 		_sparse_size = sparse
 		_trim_rect = trim
-		_sync_material(actor, "", false)
+		if actor.visible:
+			_sync_material(actor, "", false)
+			_material_dirty = false
+		else:
+			_material_dirty = true
 	offset = texture.get_size() * 0.5 - Vector2(outfit[1], outfit[2])
 	if flip_h:
 		offset.x *= -1
-	if material is ShaderMaterial and material != shared_brightness_material():
+	if not _material_dirty and material is ShaderMaterial and material != shared_brightness_material():
 		material.set_shader_parameter("logical_skin_size", texture.get_size() / float(outfit[3]))
+
+func flush_material(actor) -> void:
+	if _material_dirty:
+		_material_dirty = false
+		_sync_material(actor, "", false)
 
 func set_effect(actor, effect: String, value: float, relative := false) -> void:
 	if not effects.has(effect):
@@ -90,9 +101,14 @@ func set_effect(actor, effect: String, value: float, relative := false) -> void:
 	if next_val == effects[effect]:
 		return
 	effects[effect] = next_val
-	_sync_material(actor, effect, true)
-	if actor.visible and actor.clock:
-		actor.clock.mark_redraw()
+	_effects_zero = false
+	if actor.visible:
+		_material_dirty = false
+		_sync_material(actor, effect, true)
+		if actor.clock:
+			actor.clock.mark_redraw()
+	else:
+		_material_dirty = true
 
 func _sync_material(actor, effect: String, refresh: bool) -> void:
 	var ghost_alpha := 1.0 - clampf(effects.ghost, 0.0, 100.0) / 100.0
@@ -127,8 +143,15 @@ func _sync_material(actor, effect: String, refresh: bool) -> void:
 		self_modulate = Color(1.0, 1.0, 1.0, ghost_alpha)
 
 func clear_effects(actor) -> void:
+	if _effects_zero:
+		return
 	for effect in effects:
 		effects[effect] = 0.0
-	_sync_material(actor, "", false)
-	if actor.visible and actor.clock:
-		actor.clock.mark_redraw()
+	_effects_zero = true
+	if actor.visible:
+		_material_dirty = false
+		_sync_material(actor, "", false)
+		if actor.clock:
+			actor.clock.mark_redraw()
+	else:
+		_material_dirty = true

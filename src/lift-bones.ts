@@ -1,0 +1,914 @@
+import twEnums from 'scratch-vm/src/compiler/enums.js';
+const { InputType } = twEnums;
+
+export interface PositionerInfo {
+  variant: string;
+  stampParamIndex: number;
+  stampRequiredValue: any;
+  stampIfIndex: number;
+  hasDirection: boolean;
+  hasSize: boolean;
+  hasCostume: boolean;
+  deadInitialTurn: number | null;
+}
+
+export interface MoverInfo {
+  variant: string;
+  positionerVariant: string;
+  callIndex: number;
+}
+
+export interface DirectSegmentMatch {
+  endIndex: number;
+  prefixOps: any[];
+  startX: any | null;
+  startY: any | null;
+  direction: any | null;
+  costume: any | null;
+  size: any | null;
+  moves: any[];
+  hasStamp: boolean;
+  visualDeadAfter: boolean;
+}
+
+export interface ProcSegmentMatch {
+  endIndex: number;
+  callBlock: any;
+  mover: MoverInfo;
+  visualDeadAfter: boolean;
+}
+
+export interface PenDownTreeMatch {
+  endIndex: number;
+  treeBlock: any;
+  segCalls: Map<any, '__seg' | '__seg_vis'>;
+  skipPenUps: Set<any>;
+}
+
+export interface TargetLiftPlan {
+  enabled: boolean;
+  externallyObserved: boolean;
+  positioners: Map<string, PositionerInfo>;
+  movers: Map<string, MoverInfo>;
+  deadInitialTurns: Map<string, number>;
+  procOverwriteVisual: Set<string>;
+  deadVisualExitProcs: Set<string>;
+  usedPosVariants: Set<string>;
+  usedSegVariants: Set<string>;
+  usedSegVisVariants: Set<string>;
+  usedMoverPosVariants: Set<string>;
+}
+
+const VISUAL_READ_OPCODES = new Set([
+  'motion.direction',
+  'looks.size',
+  'looks.costumeNumber',
+  'looks.costumeName',
+  'motion.step',
+  'motion.ifOnEdgeBounce',
+  'pen.stamp',
+  'looks.show',
+  'sensing.touching',
+  'sensing.touchingColor',
+  'sensing.colorTouchingColor',
+  'sensing.distanceTo',
+]);
+
+const POS_READ_OPCODES = new Set([
+  'motion.x',
+  'motion.y',
+  'motion.direction',
+  'looks.size',
+  'looks.costumeNumber',
+  'looks.costumeName',
+]);
+
+function normalizeScratchDirection(angle: number): number {
+  if (!Number.isFinite(angle)) return angle;
+  let v = ((angle + 179) % 360 + 360) % 360 - 179;
+  if (Object.is(v, -0)) v = 0;
+  return v;
+}
+
+function scratchEqualConst(a: any, b: any): boolean {
+  const na = typeof a === 'number' ? a : (typeof a === 'string' && a.trim() !== '' ? Number(a) : typeof a === 'boolean' ? (a ? 1 : 0) : NaN);
+  const nb = typeof b === 'number' ? b : (typeof b === 'string' && b.trim() !== '' ? Number(b) : typeof b === 'boolean' ? (b ? 1 : 0) : NaN);
+  if (!Number.isNaN(na) && !Number.isNaN(nb)) return na === nb;
+  return String(a).toLowerCase() === String(b).toLowerCase();
+}
+
+function isConstNotEqual(argNode: any, requiredVal: any): boolean {
+  if (!argNode || argNode.opcode !== 'constant') return false;
+  return !scratchEqualConst(argNode.inputs.value, requiredVal);
+}
+
+function hasOpcode(node: any, pred: (op: string, n: any) => boolean): boolean {
+  if (!node || typeof node !== 'object') return false;
+  if (typeof node.opcode === 'string' && pred(node.opcode, node)) return true;
+  if (Array.isArray(node)) return node.some(item => hasOpcode(item, pred));
+  return Object.values(node).some(val => hasOpcode(val, pred));
+}
+
+function exprReadsVisualState(node: any): boolean {
+  return hasOpcode(node, op => VISUAL_READ_OPCODES.has(op));
+}
+
+function exprReadsPosOrDir(node: any): boolean {
+  return hasOpcode(node, op => POS_READ_OPCODES.has(op) || op === 'procedures.call' || op === 'op.random');
+}
+
+const BUILTIN_VISUAL_OF_PROPS = new Set([
+  'x position',
+  'y position',
+  'direction',
+  'costume #',
+  'costume name',
+  'size',
+]);
+
+// Scan every target in the project to discover which sprite names have their
+// built-in position/visual state observed externally via sensing.of (built-in
+// properties only; reading a sprite-local variable does not observe visuals),
+// touching, distanceTo, go-to, point-towards, etc.
+export function analyzeObservability(targets: any[]): Set<string> {
+  const observed = new Set<string>();
+  const spriteNames = new Set(targets.filter(t => !t.stage).map(t => t.name));
+
+  function markName(node: any, selfName: string) {
+    if (!node) return;
+    if (node.opcode === 'constant' && typeof node.inputs?.value === 'string') {
+      const targetName = node.inputs.value;
+      if (targetName !== selfName && spriteNames.has(targetName)) {
+        observed.add(targetName);
+      }
+      return;
+    }
+    // Dynamic target name: conservatively mark all other sprites as observed.
+    for (const name of spriteNames) {
+      if (name !== selfName) observed.add(name);
+    }
+  }
+
+  function walk(node: any, selfName: string) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, selfName);
+      return;
+    }
+    const op = node.opcode;
+    const a = node.inputs;
+    if (op === 'sensing.of') {
+      const prop = a?.property;
+      const isNonVisualConst = typeof prop === 'string' && !BUILTIN_VISUAL_OF_PROPS.has(prop);
+      const isNonVisualConstNode = prop?.opcode === 'constant' && typeof prop.inputs?.value === 'string' &&
+        !BUILTIN_VISUAL_OF_PROPS.has(prop.inputs.value);
+      if (!isNonVisualConst && !isNonVisualConstNode) {
+        markName(a?.object, selfName);
+      }
+    } else if (op === 'sensing.touching') {
+      markName(a?.object, selfName);
+    } else if (op === 'sensing.distanceTo') {
+      markName(a?.target, selfName);
+    } else if (op === 'compat') {
+      if (a?.opcode === 'motion_goto' || a?.opcode === 'motion_glideto') {
+        markName(a?.inputs?.TO, selfName);
+      } else if (a?.opcode === 'motion_pointtowards') {
+        markName(a?.inputs?.TOWARDS, selfName);
+      }
+    }
+    for (const v of Object.values(node)) walk(v, selfName);
+  }
+
+  for (const t of targets) {
+    for (const s of [...t.scripts, ...t.procedures]) walk(s.body, t.name);
+  }
+  return observed;
+}
+
+function extractStampGuard(cond: any): { paramIndex: number; requiredValue: any } | null {
+  if (!cond || typeof cond !== 'object') return null;
+  if (cond.opcode === 'op.equals') {
+    const l = cond.inputs?.left;
+    const r = cond.inputs?.right;
+    if (l?.opcode === 'procedures.argument' && r?.opcode === 'constant') {
+      return { paramIndex: l.inputs.index, requiredValue: r.inputs.value };
+    }
+    if (r?.opcode === 'procedures.argument' && l?.opcode === 'constant') {
+      return { paramIndex: r.inputs.index, requiredValue: l.inputs.value };
+    }
+    return null;
+  }
+  if (cond.opcode === 'op.and') {
+    return extractStampGuard(cond.inputs?.left) || extractStampGuard(cond.inputs?.right);
+  }
+  return null;
+}
+
+// Check if blocks[0] is motion.setDirection(const) and every execution path
+// overwrites direction before any non-overwrite observation (except reading
+// motion.direction inside the overwriting setDirection expression itself).
+function detectDeadInitialTurn(blocks: any[]): number | null {
+  if (!blocks.length || blocks[0].opcode !== 'motion.setDirection') return null;
+  const dirExpr = blocks[0].inputs?.direction;
+  if (!dirExpr || dirExpr.opcode !== 'constant' || typeof dirExpr.inputs?.value !== 'number' || !Number.isFinite(dirExpr.inputs.value)) {
+    return null;
+  }
+  function checkPath(seq: any[], startIdx: number): boolean {
+    for (let i = startIdx; i < seq.length; i++) {
+      const b = seq[i];
+      const op = b.opcode;
+      if (op === 'motion.setDirection') {
+        // The overwriting setDirection itself may read motion.direction; that
+        // will be folded to the known constant.
+        return !hasOpcode(b.inputs, k => k === 'procedures.call');
+      }
+      if (op === 'var.set' || op === 'motion.setXY' || op === 'motion.setX' || op === 'motion.setY' ||
+          op === 'motion.changeX' || op === 'motion.changeY') {
+        if (hasOpcode(b.inputs, k => k === 'motion.direction' || k === 'procedures.call')) return false;
+        continue;
+      }
+      if (op === 'control.if') {
+        if (hasOpcode(b.inputs.condition, k => k === 'motion.direction' || k === 'procedures.call')) return false;
+        const tOk = checkPath(b.inputs.whenTrue.blocks, 0);
+        const fOk = b.inputs.whenFalse.blocks.length ? checkPath(b.inputs.whenFalse.blocks, 0) : false;
+        if (tOk && fOk) return true;
+        return false;
+      }
+      return false;
+    }
+    return false;
+  }
+  if (!checkPath(blocks, 1)) return null;
+  return normalizeScratchDirection(dirExpr.inputs.value);
+}
+
+function analyzePositioner(proc: any, freeProcs: Set<string>): PositionerInfo | null {
+  if (!freeProcs.has(proc.variant) || !proc.body?.length) return null;
+  const forbidden = new Set([
+    'motion.step', 'motion.ifOnEdgeBounce', 'looks.show', 'looks.hide',
+    'pen.down', 'pen.up', 'pen.clear', 'sensing.touching', 'sensing.touchingColor',
+    'sensing.colorTouchingColor', 'sensing.distanceTo', 'procedures.call',
+  ]);
+  if (hasOpcode(proc.body, op => forbidden.has(op))) return null;
+  if (!hasOpcode(proc.body, op => op === 'motion.setXY' || op === 'motion.setX' || op === 'motion.setY')) return null;
+
+  let stampCount = 0;
+  hasOpcode(proc.body, op => { if (op === 'pen.stamp') stampCount++; return false; });
+  if (stampCount !== 1) return null;
+
+  // Locate top-level guarded pen.stamp at or near the end.
+  let stampIfIndex = -1;
+  let guard: { paramIndex: number; requiredValue: any } | null = null;
+  for (let i = 0; i < proc.body.length; i++) {
+    const b = proc.body[i];
+    if (b.opcode === 'control.if' && !b.inputs.whenFalse.blocks.length &&
+        b.inputs.whenTrue.blocks.length === 1 && b.inputs.whenTrue.blocks[0].opcode === 'pen.stamp') {
+      const g = extractStampGuard(b.inputs.condition);
+      if (g) {
+        stampIfIndex = i;
+        guard = g;
+      }
+    }
+  }
+  if (stampIfIndex < 0 || !guard) return null;
+
+  return {
+    variant: proc.variant,
+    stampParamIndex: guard.paramIndex,
+    stampRequiredValue: guard.requiredValue,
+    stampIfIndex,
+    hasDirection: hasOpcode(proc.body, op => op === 'motion.setDirection'),
+    hasSize: hasOpcode(proc.body, op => op === 'looks.setSize' || op === 'looks.changeSize'),
+    hasCostume: hasOpcode(proc.body, op => op === 'looks.switchCostume' || op === 'looks.nextCostume'),
+    deadInitialTurn: detectDeadInitialTurn(proc.body),
+  };
+}
+
+function analyzeMover(proc: any, freeProcs: Set<string>, positioners: Map<string, PositionerInfo>): MoverInfo | null {
+  if (!freeProcs.has(proc.variant) || !proc.body?.length) return null;
+  let callIndex = -1;
+  let posVariant = '';
+  for (let i = 0; i < proc.body.length; i++) {
+    const b = proc.body[i];
+    if (b.opcode === 'var.set') {
+      if (exprReadsVisualState(b.inputs.value) || hasOpcode(b.inputs.value, op => op === 'procedures.call')) return null;
+      continue;
+    }
+    if (b.opcode === 'procedures.call' && i === proc.body.length - 1) {
+      const pos = positioners.get(b.inputs.variant);
+      if (!pos) return null;
+      const stampArg = b.inputs.arguments[pos.stampParamIndex];
+      if (!isConstNotEqual(stampArg, pos.stampRequiredValue)) return null;
+      if (b.inputs.arguments.some(arg => exprReadsVisualState(arg) || hasOpcode(arg, op => op === 'procedures.call'))) return null;
+      callIndex = i;
+      posVariant = pos.variant;
+      continue;
+    }
+    return null;
+  }
+  if (callIndex < 0) return null;
+  return { variant: proc.variant, positionerVariant: posVariant, callIndex };
+}
+
+export interface ContinuationFrame {
+  kind: 'seq' | 'loop';
+  blocks: any[];
+  index: number;
+  loopBody?: any[];
+}
+
+// Determine whether visual sprite state (heading, costume, size) is guaranteed
+// dead after blocks[startIndex] before any possible read, optionally following
+// enclosing control-flow continuations.
+function visualStateDeadAfter(
+  blocks: any[],
+  startIndex: number,
+  plan: TargetLiftPlan,
+  ownerVariant: string | null,
+  procOverwriteVisual: Set<string>,
+  procCleanVisual: Set<string>,
+  continuations: ContinuationFrame[] = [],
+): boolean {
+  function scan(seq: any[], from: number, depth = 0): 'dead' | 'live' | 'fallthrough' {
+    if (depth > 16) return 'live';
+    for (let i = from; i < seq.length; i++) {
+      const b = seq[i];
+      const op = b.opcode;
+      if (op === 'pen.down' || op === 'pen.up' || op === 'pen.clear') continue;
+      if (op === 'pen.setColor' || op === 'pen.setSize' || op === 'pen.changeSize' ||
+          op === 'pen.setParam' || op === 'pen.changeParam' ||
+          op === 'looks.setEffect' || op === 'looks.changeEffect' || op === 'looks.clearEffects') {
+        if (exprReadsVisualState(b.inputs)) return 'live';
+        continue;
+      }
+      if (op === 'var.set' || op === 'list.replace' || op === 'list.add' || op === 'list.delete' || op === 'list.insert') {
+        if (exprReadsVisualState(b.inputs)) return 'live';
+        continue;
+      }
+      if (op === 'control.stopScript') {
+        return (ownerVariant && plan.deadVisualExitProcs.has(ownerVariant)) ? 'dead' : 'live';
+      }
+      if (op === 'procedures.call') {
+        if (b.inputs.arguments.some(exprReadsVisualState)) return 'live';
+        const v = b.inputs.variant;
+        if (procOverwriteVisual.has(v)) return 'dead';
+        if (procCleanVisual.has(v)) continue;
+        return 'live';
+      }
+      if (op === 'control.if') {
+        if (exprReadsVisualState(b.inputs.condition)) return 'live';
+        const tRes = scan(b.inputs.whenTrue.blocks, 0, depth + 1);
+        if (tRes === 'live') return 'live';
+        const fRes = b.inputs.whenFalse.blocks.length ? scan(b.inputs.whenFalse.blocks, 0, depth + 1) : 'fallthrough';
+        if (fRes === 'live') return 'live';
+        if (tRes === 'dead' && fRes === 'dead') return 'dead';
+        continue;
+      }
+      if (op === 'control.repeat') {
+        if (exprReadsVisualState(b.inputs.times)) return 'live';
+        // Loop might execute 0 times, so it cannot establish 'dead' on its own,
+        // but we must ensure the loop body doesn't read visual state first.
+        const bodyRes = scan(b.inputs.do.blocks, 0, depth + 1);
+        if (bodyRes === 'live') return 'live';
+        continue;
+      }
+      return 'live';
+    }
+    return 'fallthrough';
+  }
+
+  function checkCont(contIdx: number): boolean {
+    if (contIdx < 0) {
+      return Boolean(ownerVariant && plan.deadVisualExitProcs.has(ownerVariant));
+    }
+    const frame = continuations[contIdx];
+    if (frame.kind === 'loop' && frame.loopBody) {
+      // On loop back-edge, entering loopBody[0] must not read visual state before overwrite.
+      const backRes = scan(frame.loopBody, 0);
+      if (backRes === 'live') return false;
+      if (backRes === 'fallthrough') {
+        // Loop body falls through without overwriting -> only safe if after-loop is also dead.
+        const afterRes = scan(frame.blocks, frame.index);
+        if (afterRes === 'live') return false;
+        if (afterRes === 'dead') return true;
+        return checkCont(contIdx - 1);
+      }
+      // backRes === 'dead': also check exiting the loop.
+    }
+    const res = scan(frame.blocks, frame.index);
+    if (res === 'live') return false;
+    if (res === 'dead') return true;
+    return checkCont(contIdx - 1);
+  }
+
+  const outcome = scan(blocks, startIndex);
+  if (outcome === 'dead') return true;
+  if (outcome === 'fallthrough') return checkCont(continuations.length - 1);
+  return false;
+}
+
+function bodyOverwritesVisualBeforeRead(body: any[], procOverwriteVisual: Set<string>): boolean {
+  for (const b of body) {
+    const op = b.opcode;
+    if (op === 'pen.up' || op === 'pen.down' || op === 'pen.clear') continue;
+    if (op === 'pen.setColor' || op === 'pen.setSize' || op === 'pen.changeSize' ||
+        op === 'pen.setParam' || op === 'pen.changeParam' ||
+        op === 'looks.setEffect' || op === 'looks.changeEffect' || op === 'looks.clearEffects' ||
+        op === 'var.set') {
+      if (exprReadsVisualState(b.inputs)) return false;
+      continue;
+    }
+    if (op === 'procedures.call') {
+      if (b.inputs.arguments.some(exprReadsVisualState)) return false;
+      return procOverwriteVisual.has(b.inputs.variant);
+    }
+    if (op === 'control.if') {
+      if (exprReadsVisualState(b.inputs.condition)) return false;
+      const tOk = bodyOverwritesVisualBeforeRead(b.inputs.whenTrue.blocks, procOverwriteVisual);
+      const fOk = b.inputs.whenFalse.blocks.length
+        ? bodyOverwritesVisualBeforeRead(b.inputs.whenFalse.blocks, procOverwriteVisual)
+        : false;
+      if (tOk && fOk) return true;
+      // If branch only does side-effect-free visual-safe ops (like setting colors/effects), allow continuing past it.
+      const pureColorIf = (seq: any[]) => seq.every(s =>
+        (s.opcode === 'pen.setColor' || s.opcode === 'pen.setSize' || s.opcode === 'pen.setParam' ||
+         s.opcode === 'looks.setEffect' || s.opcode === 'looks.clearEffects' || s.opcode === 'var.set') &&
+        !exprReadsVisualState(s.inputs));
+      if (pureColorIf(b.inputs.whenTrue.blocks) && pureColorIf(b.inputs.whenFalse.blocks)) continue;
+      return false;
+    }
+    return false;
+  }
+  return false;
+}
+
+export function analyzeTargetLift(target: any, externallyObserved: boolean, freeProcs: Set<string>, enabled: boolean): TargetLiftPlan {
+  const positioners = new Map<string, PositionerInfo>();
+  const movers = new Map<string, MoverInfo>();
+  const deadInitialTurns = new Map<string, number>();
+  const procOverwriteVisual = new Set<string>();
+  const deadVisualExitProcs = new Set<string>();
+  const plan: TargetLiftPlan = {
+    enabled,
+    externallyObserved,
+    positioners,
+    movers,
+    deadInitialTurns,
+    procOverwriteVisual,
+    deadVisualExitProcs,
+    usedPosVariants: new Set(),
+    usedSegVariants: new Set(),
+    usedSegVisVariants: new Set(),
+    usedMoverPosVariants: new Set(),
+  };
+  if (!enabled || target.stage) return plan;
+
+  for (const p of target.procedures) {
+    const turn = detectDeadInitialTurn(p.body);
+    if (turn !== null) deadInitialTurns.set(p.variant, turn);
+    const pos = analyzePositioner(p, freeProcs);
+    if (pos) positioners.set(p.variant, pos);
+  }
+  for (const p of target.procedures) {
+    const mover = analyzeMover(p, freeProcs, positioners);
+    if (mover) movers.set(p.variant, mover);
+  }
+
+  // Build set of procedures that unconditionally overwrite (direction, size, costume)
+  // before reading them (least fixed point).
+  for (const [v, info] of positioners) {
+    if (info.hasDirection && info.hasSize && info.hasCostume) procOverwriteVisual.add(v);
+  }
+  for (const [v, m] of movers) {
+    if (procOverwriteVisual.has(m.positionerVariant)) procOverwriteVisual.add(v);
+  }
+  let ovChanged = true;
+  while (ovChanged) {
+    ovChanged = false;
+    for (const p of target.procedures) {
+      if (procOverwriteVisual.has(p.variant) || !p.body?.length) continue;
+      if (bodyOverwritesVisualBeforeRead(p.body, procOverwriteVisual)) {
+        procOverwriteVisual.add(p.variant);
+        ovChanged = true;
+      }
+    }
+  }
+
+  // A procedure's exit has dead visual state if:
+  // - this sprite's visual/position state is not externally observed
+  // - this procedure never shows the sprite or performs sensing
+  // - every call site to this procedure in the target has dead visual state after it
+  //   (following enclosing if/repeat continuations)
+  if (!externallyObserved) {
+    const callSites = new Map<string, { blocks: any[]; index: number; owner: string | null; conts: ContinuationFrame[] }[]>();
+    function collectCalls(blocks: any[], owner: string | null, conts: ContinuationFrame[]) {
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        if (b.opcode === 'procedures.call') {
+          const list = callSites.get(b.inputs.variant) || [];
+          list.push({ blocks, index: i, owner, conts: conts.slice() });
+          callSites.set(b.inputs.variant, list);
+        }
+        if (b.opcode === 'control.if') {
+          const nextConts: ContinuationFrame[] = [...conts, { kind: 'seq', blocks, index: i + 1 }];
+          if (b.inputs?.whenTrue?.blocks) collectCalls(b.inputs.whenTrue.blocks, owner, nextConts);
+          if (b.inputs?.whenFalse?.blocks) collectCalls(b.inputs.whenFalse.blocks, owner, nextConts);
+        } else if (b.opcode === 'control.repeat') {
+          const loopConts: ContinuationFrame[] = [...conts, { kind: 'loop', blocks, index: i + 1, loopBody: b.inputs?.do?.blocks || [] }];
+          if (b.inputs?.do?.blocks) collectCalls(b.inputs.do.blocks, owner, loopConts);
+        } else {
+          for (const key of ['do', 'whenTrue', 'whenFalse']) {
+            if (b.inputs?.[key]?.blocks) collectCalls(b.inputs[key].blocks, owner, []);
+          }
+        }
+      }
+    }
+    for (const s of target.scripts) collectCalls(s.body, null, []);
+    for (const p of target.procedures) collectCalls(p.body, p.variant, []);
+
+    // Greatest fixed point over candidate procedures (no show/sensing).
+    // Note: warp loop procedures (like bone batch drawers) can also have dead visual exits
+    // even if they take _ctx for fuel checks, as long as they never yield/show/sense.
+    const candidates = new Set<string>();
+    for (const p of target.procedures) {
+      if (hasOpcode(p.body, op => op === 'looks.show' || op.startsWith('sensing.') ||
+          op === 'control.wait' || op === 'event.broadcastAndWait' || op === 'sound.playUntilDone')) continue;
+      if (callSites.has(p.variant)) candidates.add(p.variant);
+    }
+    for (const v of candidates) deadVisualExitProcs.add(v);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const v of [...deadVisualExitProcs]) {
+        const sites = callSites.get(v) || [];
+        const ok = sites.every(({ blocks, index, owner, conts }) =>
+          visualStateDeadAfter(blocks, index + 1, plan, owner, procOverwriteVisual, deadVisualExitProcs, conts));
+        if (!ok) {
+          deadVisualExitProcs.delete(v);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return plan;
+}
+
+export function canUsePositionerPos(
+  blocks: any[],
+  index: number,
+  callBlock: any,
+  plan: TargetLiftPlan,
+  ownerVariant: string | null,
+  continuations: ContinuationFrame[] = [],
+): PositionerInfo | null {
+  if (!plan.enabled || !callBlock || callBlock.opcode !== 'procedures.call') return null;
+  const info = plan.positioners.get(callBlock.inputs.variant);
+  if (!info) return null;
+  const stampArg = callBlock.inputs.arguments[info.stampParamIndex];
+  if (!isConstNotEqual(stampArg, info.stampRequiredValue)) return null;
+
+  const dead = visualStateDeadAfter(blocks, index + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations);
+  if (!dead) return null;
+  plan.usedPosVariants.add(info.variant);
+  return info;
+}
+
+export function canUseMoverPos(
+  blocks: any[],
+  index: number,
+  callBlock: any,
+  plan: TargetLiftPlan,
+  ownerVariant: string | null,
+  continuations: ContinuationFrame[] = [],
+): MoverInfo | null {
+  if (!plan.enabled || !callBlock || callBlock.opcode !== 'procedures.call') return null;
+  const mv = plan.movers.get(callBlock.inputs.variant);
+  if (!mv) return null;
+  const dead = visualStateDeadAfter(blocks, index + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations);
+  if (!dead) return null;
+  plan.usedMoverPosVariants.add(mv.variant);
+  plan.usedPosVariants.add(mv.positionerVariant);
+  return mv;
+}
+
+export function matchProcSegment(
+  blocks: any[],
+  index: number,
+  plan: TargetLiftPlan,
+  ownerVariant: string | null,
+  continuations: ContinuationFrame[] = [],
+): ProcSegmentMatch | null {
+  if (!plan.enabled) return null;
+  if (index + 2 >= blocks.length) return null;
+  if (blocks[index].opcode !== 'pen.down') return null;
+  const mid = blocks[index + 1];
+  if (mid.opcode !== 'procedures.call') return null;
+  const mover = plan.movers.get(mid.inputs.variant);
+  if (!mover) return null;
+  if (blocks[index + 2].opcode !== 'pen.up') return null;
+
+  const deadAfter = visualStateDeadAfter(blocks, index + 3, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations);
+  if (deadAfter) {
+    plan.usedSegVariants.add(mover.variant);
+    plan.usedPosVariants.add(mover.positionerVariant);
+  } else {
+    plan.usedSegVisVariants.add(mover.variant);
+    plan.usedPosVariants.add(mover.positionerVariant);
+  }
+  return {
+    endIndex: index + 2,
+    callBlock: mid,
+    mover,
+    visualDeadAfter: deadAfter,
+  };
+}
+
+// Match `pen.down` followed by a nested exhaustive `control.if` decision tree
+// where EVERY branch executes exactly one `mover` call (drawing a single segment)
+// and then lifts the pen (either immediately inside the branch or right after the tree).
+// Leaves with dead visual state afterward use `__seg`; leaves that may exit with live
+// visual state use `__seg_vis` (segment intent without dropping heading/costume/size).
+export function matchPenDownTree(
+  blocks: any[],
+  index: number,
+  plan: TargetLiftPlan,
+  ownerVariant: string | null,
+  continuations: ContinuationFrame[] = [],
+): PenDownTreeMatch | null {
+  if (!plan.enabled) return null;
+  if (index + 1 >= blocks.length) return null;
+  if (blocks[index].opcode !== 'pen.down') return null;
+  const tree = blocks[index + 1];
+  if (tree.opcode !== 'control.if') return null;
+
+  const hasTrailingPenUp = index + 2 < blocks.length && blocks[index + 2].opcode === 'pen.up';
+  const tailStart = hasTrailingPenUp ? index + 3 : index + 2;
+  const tailDead = visualStateDeadAfter(blocks, tailStart, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations);
+
+  // Confirm that if a branch omits an in-branch pen.up, an enclosing pen.up
+  // follows with no intervening pen/motion ops.
+  function hasEnclosingPenUp(seq: any[], from: number, conts: ContinuationFrame[], ci: number): boolean {
+    for (let i = from; i < seq.length; i++) {
+      const op = seq[i].opcode;
+      if (op === 'pen.up') return true;
+      if (op === 'looks.clearEffects' || op === 'var.set') continue;
+      return false;
+    }
+    if (ci >= 0 && conts[ci].kind === 'seq') {
+      return hasEnclosingPenUp(conts[ci].blocks, conts[ci].index, conts, ci - 1);
+    }
+    return false;
+  }
+  const outerHasPenUp = hasTrailingPenUp || hasEnclosingPenUp(blocks, index + 2, continuations, continuations.length - 1);
+
+  const segCalls = new Map<any, '__seg' | '__seg_vis'>();
+  const skipPenUps = new Set<any>();
+  const usedDeadMovers = new Set<MoverInfo>();
+  const usedVisMovers = new Set<MoverInfo>();
+
+  function checkBranch(seq: any[]): boolean {
+    if (!seq.length) return false; // Must be exhaustive; empty branch would draw a dot!
+    if (seq.length === 1 && seq[0].opcode === 'control.if') {
+      const n = seq[0];
+      if (!n.inputs.whenTrue.blocks.length || !n.inputs.whenFalse.blocks.length) return false;
+      if (hasOpcode(n.inputs.condition, op => op === 'procedures.call' || op.startsWith('pen.'))) return false;
+      return checkBranch(n.inputs.whenTrue.blocks) && checkBranch(n.inputs.whenFalse.blocks);
+    }
+    let k = 0;
+    while (k < seq.length && seq[k].opcode === 'var.set') {
+      if (hasOpcode(seq[k].inputs, op => op === 'procedures.call' || op.startsWith('pen.'))) return false;
+      k++;
+    }
+    if (k >= seq.length) return false;
+    const call = seq[k];
+    if (call.opcode !== 'procedures.call') return false;
+    const mv = plan.movers.get(call.inputs.variant);
+    if (!mv) return false;
+    if (call.inputs.arguments.some(arg => hasOpcode(arg, op => op === 'procedures.call' || op.startsWith('pen.')))) return false;
+
+    const rest = seq.slice(k + 1);
+    if (rest.length === 0) {
+      if (!outerHasPenUp) return false;
+      const suffix = tailDead ? '__seg' : '__seg_vis';
+      segCalls.set(call, suffix);
+      (tailDead ? usedDeadMovers : usedVisMovers).add(mv);
+      return true;
+    }
+    if (rest[0].opcode === 'pen.up') {
+      const restDead = visualStateDeadAfter(seq, k + 2, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs,
+        [...continuations, { kind: 'seq', blocks, index: tailStart }]);
+      const suffix = restDead ? '__seg' : '__seg_vis';
+      segCalls.set(call, suffix);
+      skipPenUps.add(rest[0]);
+      (restDead ? usedDeadMovers : usedVisMovers).add(mv);
+      return true;
+    }
+    return false;
+  }
+
+  if (!tree.inputs.whenTrue.blocks.length || !tree.inputs.whenFalse.blocks.length) return null;
+  if (hasOpcode(tree.inputs.condition, op => op === 'procedures.call' || op.startsWith('pen.'))) return null;
+  if (!checkBranch(tree.inputs.whenTrue.blocks) || !checkBranch(tree.inputs.whenFalse.blocks)) return null;
+  if (!segCalls.size) return null;
+
+  for (const mv of usedDeadMovers) {
+    plan.usedSegVariants.add(mv.variant);
+    plan.usedPosVariants.add(mv.positionerVariant);
+  }
+  for (const mv of usedVisMovers) {
+    plan.usedSegVisVariants.add(mv.variant);
+    plan.usedPosVariants.add(mv.positionerVariant);
+  }
+  return {
+    endIndex: hasTrailingPenUp ? index + 2 : index + 1,
+    treeBlock: tree,
+    segCalls,
+    skipPenUps,
+  };
+}
+
+// Match direct block-level segment intent:
+//   [optional prefix: setXY, setDirection, switchCostume, setSize, setEffect, pen.setColor/Size/Param]
+//   pen.down
+//   1..N pure moves (motion.step, motion.setXY, motion.changeX/Y, motion.setX/Y)
+//   pen.up
+//   [optional suffix: pen.stamp]
+export function matchDirectSegment(
+  blocks: any[],
+  index: number,
+  plan: TargetLiftPlan,
+  ownerVariant: string | null,
+): DirectSegmentMatch | null {
+  if (!plan.enabled) return null;
+  let i = index;
+  const prefixOps: any[] = [];
+  let startX: any = null;
+  let startY: any = null;
+  let direction: any = null;
+  let costume: any = null;
+  let size: any = null;
+
+  const prefixAllowed = new Set([
+    'motion.setXY', 'motion.setX', 'motion.setY', 'motion.setDirection',
+    'looks.switchCostume', 'looks.setSize', 'looks.setEffect', 'looks.changeEffect', 'looks.clearEffects',
+    'pen.setColor', 'pen.setSize', 'pen.changeSize', 'pen.setParam', 'pen.changeParam',
+  ]);
+
+  while (i < blocks.length && blocks[i].opcode !== 'pen.down') {
+    const b = blocks[i];
+    if (!prefixAllowed.has(b.opcode)) return null;
+    if (exprReadsPosOrDir(b.inputs)) return null;
+    if (b.opcode === 'motion.setXY') {
+      startX = b.inputs.x;
+      startY = b.inputs.y;
+    } else if (b.opcode === 'motion.setX') {
+      startX = b.inputs.x;
+    } else if (b.opcode === 'motion.setY') {
+      startY = b.inputs.y;
+    } else if (b.opcode === 'motion.setDirection') {
+      direction = b.inputs.direction;
+    } else if (b.opcode === 'looks.switchCostume') {
+      costume = b.inputs.costume;
+    } else if (b.opcode === 'looks.setSize') {
+      size = b.inputs.size;
+    } else {
+      prefixOps.push(b);
+    }
+    i++;
+  }
+  if (i >= blocks.length || blocks[i].opcode !== 'pen.down') return null;
+  // Require at least startX & startY both set or both unset so we don't partially mix.
+  if ((startX === null) !== (startY === null)) return null;
+  i++; // consume pen.down
+
+  const moveAllowed = new Set([
+    'motion.step', 'motion.setXY', 'motion.changeX', 'motion.changeY', 'motion.setX', 'motion.setY',
+  ]);
+  const moves: any[] = [];
+  while (i < blocks.length && moveAllowed.has(blocks[i].opcode)) {
+    const b = blocks[i];
+    if (exprReadsPosOrDir(b.inputs)) return null;
+    moves.push(b);
+    i++;
+  }
+  if (!moves.length) return null;
+  if (i >= blocks.length || blocks[i].opcode !== 'pen.up') return null;
+  let endIndex = i;
+  let hasStamp = false;
+  if (i + 1 < blocks.length && blocks[i + 1].opcode === 'pen.stamp') {
+    hasStamp = true;
+    endIndex = i + 1;
+  }
+
+  // Check if visual state (direction/costume/size) is dead after this segment (only relevant when !hasStamp).
+  const visualDeadAfter = !hasStamp && !plan.externallyObserved &&
+    visualStateDeadAfter(blocks, endIndex + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs);
+
+  return {
+    endIndex,
+    prefixOps,
+    startX,
+    startY,
+    direction,
+    costume,
+    size,
+    moves,
+    hasStamp,
+    visualDeadAfter,
+  };
+}
+
+// Check if a synchronous repeat/for loop body draws a single pure segment per
+// iteration (no pen color/size changes, no stamps, no calls, no yields) so the
+// whole loop can collect segments into a PackedVector2Array and flush once.
+export function matchLoopSegmentBatch(
+  loopBlocks: any[],
+  willYield: boolean,
+  plan: TargetLiftPlan,
+): { segIndex: number; match: DirectSegmentMatch } | null {
+  if (!plan.enabled || willYield || !loopBlocks.length) return null;
+  let segIndex = -1;
+  let found: DirectSegmentMatch | null = null;
+  for (let i = 0; i < loopBlocks.length; i++) {
+    const b = loopBlocks[i];
+    if (b.opcode === 'var.set') {
+      if (exprReadsPosOrDir(b.inputs.value)) return null;
+      continue;
+    }
+    const m = matchDirectSegment(loopBlocks, i, plan, null);
+    if (m && !found && !m.hasStamp && !m.prefixOps.length &&
+        m.startX !== null && m.startY !== null && m.moves.length === 1 &&
+        m.costume === null && m.size === null) {
+      // Only allow direction if needed by motion.step (computed locally without mutating sprite).
+      if (m.direction !== null && m.moves[0].opcode !== 'motion.step') return null;
+      segIndex = i;
+      found = m;
+      i = m.endIndex;
+      continue;
+    }
+    return null;
+  }
+  if (!found || segIndex < 0) return null;
+  return { segIndex, match: found };
+}
+
+export interface TrigCacheSpec {
+  key: string; // var scope + id
+  variable: any;
+  slot: number;
+  nativeTrig: boolean;
+}
+
+// Find scalar variables that are passed to BOTH op.cos and op.sin inside a
+// procedure (and never written inside that procedure), eligible for a 1-slot
+// exact floating-point equality cache on the actor.
+export function findTrigCacheVars(
+  procBody: any[],
+  isNativeTrig: (node: any) => boolean,
+): Map<string, TrigCacheSpec> {
+  const written = new Set<string>();
+  const cosNodes = new Map<string, { variable: any; native: boolean; mixed: boolean }>();
+  const sinNodes = new Map<string, { variable: any; native: boolean; mixed: boolean }>();
+
+  function varKey(v: any): string {
+    return (v.scope === 'stage' ? 'stage:' : 'local:') + String(v.id);
+  }
+  function unwrapVar(node: any): any {
+    if (!node || typeof node !== 'object') return null;
+    if (node.opcode === 'var.get') return node.inputs.variable;
+    if (node.opcode === 'cast.toNumber') return unwrapVar(node.inputs.target);
+    return null;
+  }
+  function record(map: Map<string, { variable: any; native: boolean; mixed: boolean }>, v: any, native: boolean) {
+    const k = varKey(v);
+    const prev = map.get(k);
+    if (!prev) map.set(k, { variable: v, native, mixed: false });
+    else if (prev.native !== native) prev.mixed = true;
+  }
+  function walk(node: any) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.opcode === 'var.set' && node.inputs?.variable) {
+      written.add(varKey(node.inputs.variable));
+    } else if (node.opcode === 'op.cos') {
+      const v = unwrapVar(node.inputs?.value);
+      if (v) record(cosNodes, v, isNativeTrig(node));
+    } else if (node.opcode === 'op.sin') {
+      const v = unwrapVar(node.inputs?.value);
+      if (v) record(sinNodes, v, isNativeTrig(node));
+    }
+    for (const val of Object.values(node)) walk(val);
+  }
+  walk(procBody);
+
+  const result = new Map<string, TrigCacheSpec>();
+  let slot = 0;
+  for (const [key, c] of cosNodes) {
+    const s = sinNodes.get(key);
+    if (!s || written.has(key) || c.mixed || s.mixed || c.native !== s.native) continue;
+    slot++;
+    result.set(key, { key, variable: c.variable, slot, nativeTrig: c.native });
+  }
+  return result;
+}

@@ -73,6 +73,57 @@ func down(actor) -> void:
 func up() -> void:
 	pen_is_down = false
 
+func draw_segment(actor, start: Vector2, finish: Vector2) -> void:
+	pen_is_down = false
+	var pen = actor.clock.get_pen()
+	actor.clock.mark_redraw(true)
+	var p0 := Vector2(start.x, -start.y)
+	var p1 := Vector2(finish.x, -finish.y)
+	# Preserve exact pixel equivalence with pen_down() + move + pen_up():
+	# opaque axis-aligned strokes already cover the starting cap circle,
+	# while diagonal, translucent, CPU-oracle or traced strokes emit both.
+	if pen_ink.a >= 1.0 and (start.x == finish.x or start.y == finish.y) and not pen.trace_enabled and pen.cpu_ink == null:
+		pen.draw_segment(p0, p1, pen_diameter, pen_ink)
+	else:
+		pen.stroke(p0, p0, pen_diameter, pen_ink)
+		pen.stroke(p0, p1, pen_diameter, pen_ink)
+
+func draw_segments(actor, segments: PackedVector2Array) -> void:
+	var n := segments.size()
+	if n < 2:
+		return
+	pen_is_down = false
+	var pen = actor.clock.get_pen()
+	actor.clock.mark_redraw(true)
+	var opaque_fast: bool = pen_ink.a >= 1.0 and not pen.trace_enabled and pen.cpu_ink == null
+	if opaque_fast:
+		var all_aligned := true
+		var i := 0
+		while i + 1 < n:
+			var a := segments[i]
+			var b := segments[i + 1]
+			if a.x != b.x and a.y != b.y:
+				all_aligned = false
+				break
+			i += 2
+		if all_aligned:
+			var stage_pts := PackedVector2Array()
+			stage_pts.resize(n)
+			for k in n:
+				stage_pts[k] = Vector2(segments[k].x, -segments[k].y)
+			pen.draw_segments(stage_pts, pen_diameter, pen_ink)
+			return
+	var j := 0
+	while j + 1 < n:
+		var p0 := Vector2(segments[j].x, -segments[j].y)
+		var p1 := Vector2(segments[j + 1].x, -segments[j + 1].y)
+		if opaque_fast and (segments[j].x == segments[j + 1].x or segments[j].y == segments[j + 1].y):
+			pen.draw_segment(p0, p1, pen_diameter, pen_ink)
+		else:
+			pen.stroke(p0, p0, pen_diameter, pen_ink)
+			pen.stroke(p0, p1, pen_diameter, pen_ink)
+		j += 2
+
 func clear(actor) -> void:
 	actor.clock.get_pen().clear_ink()
 	actor.clock.mark_redraw(true)

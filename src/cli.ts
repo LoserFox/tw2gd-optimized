@@ -10,20 +10,22 @@ async function main() {
   if (
     !input ||
     !out ||
-    options.some((x) => !['--ir', '--baseline', '--no-vsync', '--sparse-textures', '--csharp-hotspots','--compact','--readable','--allow-reviewed-deviations'].includes(x) && !/^--trim-textures(?:=\d+)?$/.test(x) && !/^--(?:no-)?readable-|^--readability=|^--names=|^--operators=|^--functions=|^--operator-profile=|^--review-decisions=/.test(x))
+    options.some((x) => !['--ir', '--baseline', '--no-vsync', '--sparse-textures', '--csharp-hotspots','--compact','--readable','--allow-reviewed-deviations'].includes(x) && !/^--trim-textures(?:=\d+)?$/.test(x) && !/^--(?:no-)?readable-|^--readability=|^--names=|^--operators=|^--functions=|^--operator-profile=|^--review-decisions=|^--lift=/.test(x))
   )
-    throw Error('Usage: tw2gd INPUT.sb3 NEW_DIRECTORY [--ir] [--baseline] [--no-vsync] [--sparse-textures] [--trim-textures[=ALPHA]] [--csharp-hotspots] [--compact|--readable|--readability='+keys.join(',')+'] [--[no-]readable-KEY] [--names=ALIAS.json] [--operators=off|probe|guarded|trial] [--functions=off|probe|guarded|trial] [--operator-profile=REPORT.json] [--review-decisions=DECISIONS.json] [--allow-reviewed-deviations]');
+    throw Error('Usage: tw2gd INPUT.sb3 NEW_DIRECTORY [--ir] [--baseline] [--no-vsync] [--sparse-textures] [--trim-textures[=ALPHA]] [--lift=off|bones] [--csharp-hotspots] [--compact|--readable|--readability='+keys.join(',')+'] [--[no-]readable-KEY] [--names=ALIAS.json] [--operators=off|probe|guarded|trial] [--functions=off|probe|guarded|trial] [--operator-profile=REPORT.json] [--review-decisions=DECISIONS.json] [--allow-reviewed-deviations]');
   const aliases=options.find(x=>x.startsWith('--names='));
   const operators=options.find(x=>x.startsWith('--operators='));
   const functions=options.find(x=>x.startsWith('--functions='));
   const operatorProfile=options.find(x=>x.startsWith('--operator-profile='));
   const reviewDecisions=options.find(x=>x.startsWith('--review-decisions='));
+  const liftOption=options.find(x=>x.startsWith('--lift='));
   const trimOption=options.find(x=>x.startsWith('--trim-textures'));
   const trimTextures=trimOption?Number(trimOption.split('=')[1]||2):0;
   const result = await compile(await fs.readFile(input), {
     simplify: !options.includes('--baseline'),
     sparseTextures: options.includes('--sparse-textures'),
     trimTextures: Number.isInteger(trimTextures) && trimTextures>1 ? trimTextures : 0,
+    lift: liftOption ? liftOption.slice(7) : 'off',
     vsync: !options.includes('--no-vsync'),
     readability:parseReadability(options),
     operatorMode:operators?.slice(12),

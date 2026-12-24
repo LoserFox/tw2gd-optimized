@@ -15,6 +15,7 @@ import { resolveNames } from './names.ts';
 import { stateTypes } from './analysis.ts';
 import { resolveReadability } from './readability.ts';
 import { actor, assetSource, bindings, symbols } from './backend.ts';
+import { analyzeObservability } from './lift-bones.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -36,12 +37,15 @@ async function compile(buffer, options: Record<string, any> = {}) {
 // Every candidate starts from the same TW trees. Diagnostics are local to one emission.
 async function emit(source, options: Record<string, any> = {}) {
   const profile = resolveProfile(options);
+  const liftMode = options.lift || 'off';
+  if (!['off', 'bones'].includes(liftMode)) throw Error('Invalid lift mode: ' + liftMode);
   const operators=operatorSettings(options,source.sourceHash);
   const readability = resolveReadability(options.readability);
   const sourceMap = {format:"tw2gd/source-map-1",readability,actors:[]};
   const ir = { ...source.ir, errors: [...source.ir.errors] };
   const files = new Map();
   const targets = ir.targets.slice().sort((a, b) => Number(b.stage) - Number(a.stage));
+  const externallyObserved = liftMode === 'bones' ? analyzeObservability(targets) : new Set<string>();
   const types = stateTypes(targets);
   const reserved = new Set([...((await fs.readFile(path.join(__dirname,'../runtime/actor.gd'),'utf8')).matchAll(/^(?:static )?(?:func|var|const) (\w+)/gm))].map(m=>m[1]));
   const aliases=resolveNames(targets,options.names,reserved);
@@ -150,6 +154,7 @@ async function emit(source, options: Record<string, any> = {}) {
       operators,
       broadcasts,
       inputs,
+      { mode: liftMode, externallyObserved: externallyObserved.has(t.name) },
     );
     if(readability.sourceMap||operators.enabled)sourceMap.actors.push(metadata);
     files.set(actorScriptPath, script);

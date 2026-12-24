@@ -4,6 +4,18 @@ import { numericParameters, contextFreeProcedures, commandProcedures, numericArg
 import {specs as functionSpecs,foldDegrees} from './native-functions.ts';
 import {ops as operatorSymbols,names as operatorNames,operatorSites,reviewId,operationDescription} from './operators.ts';
 import { wrapLines, namespaceMath } from './readability.ts';
+import {
+  analyzeTargetLift,
+  canUsePositionerPos,
+  canUseMoverPos,
+  matchProcSegment,
+  matchPenDownTree,
+  matchDirectSegment,
+  matchLoopSegmentBatch,
+  findTrigCacheVars,
+  type TrigCacheSpec,
+  type ContinuationFrame,
+} from './lift-bones.ts';
 const quote = JSON.stringify;
 function literal(value) {
   if (Array.isArray(value)) return '[' + value.map(literal).join(', ') + ']';
@@ -80,7 +92,7 @@ function colorTest(block) {
   return test.opcode === 'sensing.touchingColor' && test.inputs.color.opcode === 'constant' ? test : null;
 }
 
-function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<any, any> = new Map(), scheduled = false, readability: Record<string, any> = {}, metadata: Record<string, any> = {}, types: any = null, aliases: any = null, operators: Record<string, any> = {mode:'off',proven:new Set()}, broadcasts: any = null, inputs: any = null) {
+function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<any, any> = new Map(), scheduled = false, readability: Record<string, any> = {}, metadata: Record<string, any> = {}, types: any = null, aliases: any = null, operators: Record<string, any> = {mode:'off',proven:new Set()}, broadcasts: any = null, inputs: any = null, lift: { mode?: string; externallyObserved?: boolean } = {}) {
   const lines = ['extends "res://compat/actor.gd"', ''];
   const name = symbols();
   const costumeIndices = new Map<string, number>();
@@ -91,6 +103,20 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   const operatorMap=operators.enabled?operatorSites(t):null;
   if(operatorMap){metadata.operatorSites=operatorMap.sites;for(const row of operatorMap.sites)row.file=metadata.file;}
   const free = readability.contextFreeProcedures ? contextFreeProcedures(t) : new Set();
+  const liftFree = lift?.mode === 'bones' && !probe ? (readability.contextFreeProcedures ? free : contextFreeProcedures(t)) : free;
+  const liftPlan = analyzeTargetLift(t, Boolean(lift?.externallyObserved), liftFree as Set<string>, lift?.mode === 'bones' && !probe);
+  let activeTrigCache: Map<string, TrigCacheSpec> | null = null;
+  const trigCacheDecls: string[] = [];
+  const trigCacheByProc = new Map<string, Map<string, TrigCacheSpec>>();
+  let nextTrigSlot = 0;
+  let foldedInitialDir: number | null = null;
+  let positionFnOverride: string | null = null;
+  let skipVisualInVariant = false;
+  let skipStampIfIndex = -1;
+  let activeSegBatch: string | null = null;
+  let activeSegCallNodes: Map<any, '__seg' | '__seg_vis'> | null = null;
+  let activeSkipPenUpNodes: Set<any> | null = null;
+  const liftConts: ContinuationFrame[] = [];
   const commands=readability.commandProcedures?commandProcedures(t):new Set();
   const context = variant => scheduled && !free.has(variant);
   if (readability.sourceMap) {
@@ -275,7 +301,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     }
     return result;
   }
-  function procCall(a, asInput) {
+  function procCall(a, asInput, fnSuffix = '') {
     const p = procs.get(a.variant);
     if (!p) return error('procedures.call','Missing ' + a.variant);
     if (!scheduled && p.yields) return error('procedures.call','Yielding call requires scheduler');
@@ -289,7 +315,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       exprEmit('await clock.yield_thread(_ctx)');
       exprEmit('if _ctx.stopped: '+finish());
     }
-    const call = `${p.yields ? 'await ' : ''}${p.fn}(${[...(context(p.variant)?['_ctx']:[]),...args].join(', ')})`;
+    const call = `${p.yields ? 'await ' : ''}${p.fn}${fnSuffix}(${[...(context(p.variant)?['_ctx']:[]),...args].join(', ')})`;
     if (asInput) {
       const temp = freeze(call);
       if (context(p.variant)) exprEmit('if _ctx.stopped: '+finish());
@@ -301,7 +327,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   // Hoist only within a single atomic move. No lists, RNG, timers, reporters,
   // short circuits or probe sites are allowed in this region.
   let coordinateTemps: WeakMap<object, string> | undefined;
-  function emitPosition(x, y, emit) {
+  function emitPosition(x, y, emit, fnName = positionFnOverride || 'set_xy') {
       // The move-scoped hoist below already covers repeated math inside one
       // position; keep the block-level reuse cache out of this statement.
       const reuseWasActive = reuseActive;
@@ -340,7 +366,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         for (const n of nodes) coordinateTemps.set(n, local);
       }
     }
-    emit(`set_xy(${expr(x)}, ${expr(y)})`);
+    emit(`${fnName}(${expr(x)}, ${expr(y)})`);
     coordinateTemps = undefined;
       reuseActive = reuseWasActive;
   }
@@ -408,6 +434,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     const { opcode: op, inputs: a } = node;
     const site=operatorMap?.byId.get(operatorMap.nodes.get(node));
     if(site)site.line=lines.length+1;
+    if (activeTrigCache && (op === 'op.sin' || op === 'op.cos')) {
+      const inner = a.value?.opcode === 'cast.toNumber' ? a.value.inputs.target : a.value;
+      if (inner?.opcode === 'var.get') {
+        const v = inner.inputs.variable;
+        const spec = activeTrigCache.get((v.scope === 'stage' ? 'stage:' : 'local:') + String(v.id));
+        if (spec) return `_trig_${op.slice(3)}_${spec.slot}`;
+      }
+    }
     // Optional counterexample-driven native-operator experiment. No
     // duplicated operand evaluation: the probe/guard receives each raw
     // operand once, and a trial writes the actual native GDScript operator.
@@ -646,7 +680,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       case 'motion.y':
         return 'limit_precision(scratch_y)';
       case 'motion.direction':
-        return 'heading';
+        return foldedInitialDir !== null ? literal(foldedInitialDir) : 'heading';
       case 'mouse.x':
         return 'clock.mouse_scratch.x';
       case 'mouse.y':
@@ -685,13 +719,145 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     reuseCache = new Map();
     reuseCounts = countPure(blocks);
     reuseActive = true;
-    if (!blocks.length) emit('pass');
+    const emittedBefore = lines.length;
     let groupedUntil = 0;
-    for (const [index, b] of blocks.entries()) {
+    for (let index = 0; index < blocks.length; index++) {
+      const b = blocks[index];
       exprEmit = emit;
       current = b.blockId;
       if (readability.sourceMap && current != null) metadata.blocks.push({id:current,owner:owner.variant||owner.id,line:lines.length+1});
       const a = b.inputs;
+      if (skipVisualInVariant) {
+        if (b.opcode === 'motion.setDirection' || b.opcode === 'looks.setSize' ||
+            b.opcode === 'looks.changeSize' || b.opcode === 'looks.switchCostume' ||
+            b.opcode === 'looks.nextCostume') {
+          continue;
+        }
+      }
+      if (depth === 1 && index === skipStampIfIndex && b.opcode === 'control.if') {
+        continue;
+      }
+      if (activeSkipPenUpNodes?.has(b)) {
+        continue;
+      }
+      if (activeSegCallNodes?.has(b)) {
+        emit(procCall(a, false, activeSegCallNodes.get(b)!));
+        reuseCache.clear();
+        continue;
+      }
+      if (liftPlan.enabled && !probe && !skipVisualInVariant && !positionFnOverride) {
+        const procSeg = matchProcSegment(blocks, index, liftPlan, owner?.variant || null, liftConts);
+        if (procSeg) {
+          emit(procCall(procSeg.callBlock.inputs, false, procSeg.visualDeadAfter ? '__seg' : '__seg_vis'));
+          reuseCache.clear();
+          index = procSeg.endIndex;
+          continue;
+        }
+        const treeSeg = matchPenDownTree(blocks, index, liftPlan, owner?.variant || null, liftConts);
+        if (treeSeg) {
+          const prevSeg = activeSegCallNodes;
+          const prevSkip = activeSkipPenUpNodes;
+          activeSegCallNodes = treeSeg.segCalls;
+          activeSkipPenUpNodes = treeSeg.skipPenUps;
+          liftConts.push({ kind: 'seq', blocks, index: treeSeg.endIndex + 1 });
+          stack([treeSeg.treeBlock], depth);
+          liftConts.pop();
+          activeSegCallNodes = prevSeg;
+          activeSkipPenUpNodes = prevSkip;
+          reuseCache.clear();
+          index = treeSeg.endIndex;
+          continue;
+        }
+        if (b.opcode === 'procedures.call') {
+          const posInfo = canUsePositionerPos(blocks, index, b, liftPlan, owner?.variant || null, liftConts);
+          if (posInfo) {
+            emit(procCall(a, false, '__pos'));
+            reuseCache.clear();
+            continue;
+          }
+          const moverPos = canUseMoverPos(blocks, index, b, liftPlan, owner?.variant || null, liftConts);
+          if (moverPos) {
+            emit(procCall(a, false, '__pos'));
+            reuseCache.clear();
+            continue;
+          }
+        }
+        const directSeg = matchDirectSegment(blocks, index, liftPlan, owner?.variant || null);
+        if (directSeg) {
+          for (const pOp of directSeg.prefixOps) {
+            stack([pOp], depth);
+          }
+          let curX = directSeg.startX ? expr(directSeg.startX) : 'scratch_x';
+          let curY = directSeg.startY ? expr(directSeg.startY) : 'scratch_y';
+          const needsStep = directSeg.moves.some(m => m.opcode === 'motion.step');
+          let stepDirExpr = 'heading';
+          if (directSeg.direction !== null && needsStep) {
+            const dirTmp = name('seg_', 'dir');
+            emit(`var ${dirTmp}: float = ${expr(directSeg.direction)}`);
+            emit(`if is_finite(${dirTmp}): ${dirTmp} = fposmod(${dirTmp} + 179.0, 360.0) - 179.0`);
+            stepDirExpr = dirTmp;
+          }
+          if (directSeg.moves.length > 1 || needsStep) {
+            const xTmp = name('seg_', 'x');
+            const yTmp = name('seg_', 'y');
+            emit(`var ${xTmp}: float = ${curX}`);
+            emit(`var ${yTmp}: float = ${curY}`);
+            curX = xTmp;
+            curY = yTmp;
+          }
+          for (const mv of directSeg.moves) {
+            let nextX = curX, nextY = curY;
+            if (mv.opcode === 'motion.step') {
+              const distTmp = name('seg_', 'dist');
+              const radTmp = name('seg_', 'rad');
+              const nxTmp = name('seg_', 'nx');
+              const nyTmp = name('seg_', 'ny');
+              emit(`var ${distTmp}: float = ${expr(mv.inputs.steps)}`);
+              emit(`var ${radTmp}: float = deg_to_rad(90.0 - ${stepDirExpr})`);
+              emit(`var ${nxTmp}: float = ${curX} + cos(${radTmp}) * ${distTmp}`);
+              emit(`var ${nyTmp}: float = ${curY} + sin(${radTmp}) * ${distTmp}`);
+              nextX = nxTmp;
+              nextY = nyTmp;
+            } else if (mv.opcode === 'motion.setXY') {
+              nextX = expr(mv.inputs.x);
+              nextY = expr(mv.inputs.y);
+            } else if (mv.opcode === 'motion.changeX') {
+              nextX = `(${curX} + ${expr(mv.inputs.dx)})`;
+            } else if (mv.opcode === 'motion.changeY') {
+              nextY = `(${curY} + ${expr(mv.inputs.dy)})`;
+            } else if (mv.opcode === 'motion.setX') {
+              nextX = expr(mv.inputs.x);
+            } else if (mv.opcode === 'motion.setY') {
+              nextY = expr(mv.inputs.y);
+            }
+            if (activeSegBatch && directSeg.moves.length === 1) {
+              emit(`${activeSegBatch}.append(Vector2(${curX}, ${curY}))`);
+              emit(`${activeSegBatch}.append(Vector2(${nextX}, ${nextY}))`);
+            } else {
+              emit(`pen_draw_segment(${curX}, ${curY}, ${nextX}, ${nextY})`);
+            }
+            if (directSeg.moves.length > 1) {
+              emit(`${curX} = ${nextX}`);
+              emit(`${curY} = ${nextY}`);
+            }
+          }
+          if (directSeg.hasStamp || !directSeg.visualDeadAfter) {
+            if (directSeg.direction !== null) {
+              emit(needsStep ? `heading = ${stepDirExpr}` : `turn_to(${expr(directSeg.direction)})`);
+            }
+            if (directSeg.size !== null) emit(`set_sprite_size(${expr(directSeg.size)})`);
+            if (directSeg.costume !== null) {
+              const hint = directSeg.costume.opcode === 'constant' && typeof directSeg.costume.inputs.value === 'string'
+                ? costumeIndices.get(directSeg.costume.inputs.value) : undefined;
+              emit(`switch_costume(${expr(directSeg.costume)}${hint === undefined ? '' : ', ' + hint})`);
+            }
+            if (directSeg.hasStamp) emit('pen_stamp()');
+          }
+          reuseCache.clear();
+          index = directSeg.endIndex;
+          continue;
+        }
+      }
       switch (b.opcode) {
         case 'control.if': {
           if (index >= groupedUntil && !probe) {
@@ -711,16 +877,28 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           emit(`if ${readability.formatData?statementExpr(expr(a.condition)):expr(a.condition)}:`);
           const test = colorTest(b);
           if (test) colorReads.delete(test);
+          const savedFoldDir = foldedInitialDir;
+          liftConts.push({ kind: 'seq', blocks, index: index + 1 });
           stack(a.whenTrue.blocks, depth + 1);
           if (a.whenFalse.blocks.length) {
+            foldedInitialDir = savedFoldDir;
             emit('else:');
             stack(a.whenFalse.blocks, depth + 1);
           }
+          liftConts.pop();
+          foldedInitialDir = null;
           break;
         }
         case 'control.repeat':
         case 'control.while': {
-            const willYield = scheduled ? (!owner.warp || Boolean(a.warpTimer)) : Boolean(b.yields);
+          const willYield = scheduled ? (!owner.warp || Boolean(a.warpTimer)) : Boolean(b.yields);
+          const loopBatch = (b.opcode === 'control.repeat' && !skipVisualInVariant && !activeSegBatch)
+            ? matchLoopSegmentBatch(a.do.blocks, willYield, liftPlan) : null;
+          let batchVar: string | null = null;
+          if (loopBatch) {
+            batchVar = name('seg_batch_', 'pts');
+            emit(`var ${batchVar} := PackedVector2Array()`);
+          }
             const hoists = hoistLoopInvariants(a.do.blocks, willYield);
             const savedTemps = loopTemps;
             loopTemps = new Map(savedTemps);
@@ -747,7 +925,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             } else emit(`while ${readability.formatData?statementExpr(expr(a.condition)):expr(a.condition)}:`);
           }
           if (scheduled && owner.warp && !a.warpTimer) emit('    if not clock.consume_fuel(_ctx): '+finish());
+          const savedSegBatch = activeSegBatch;
+          if (batchVar) activeSegBatch = batchVar;
+          liftConts.push({ kind: 'loop', blocks, index: index + 1, loopBody: a.do.blocks });
           stack(a.do.blocks, depth + 1);
+          liftConts.pop();
+          activeSegBatch = savedSegBatch;
           if (scheduled && owner.warp && a.warpTimer) {
             emit('    if clock.warp_stuck():');
             emit('        '+yieldCode);
@@ -756,6 +939,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             emit('    '+yieldCode);
             if (scheduled) emit('    if _ctx.stopped: '+finish());
           }
+          if (batchVar) emit(`pen_draw_segments(${batchVar})`);
             loopTemps = savedTemps;
           break;
         }
@@ -915,6 +1099,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           break;
         case 'motion.setDirection':
           emit(`turn_to(${expr(a.direction)})`);
+          foldedInitialDir = null;
           break;
         case 'motion.ifOnEdgeBounce':
           emit('bounce_at_edge()');
@@ -1070,6 +1255,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             if (entry.arg || entry.deps.has(id)) reuseCache.delete(key);
         } else reuseCache.clear();
       }
+      if (lines.length === emittedBefore) emit('pass');
       reuseCache = outerCache;
       reuseCounts = outerCounts;
       reuseActive = outerActive;
@@ -1082,6 +1268,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       lines.push(head+'[', ...v.value.map(x=>'    '+literal(x)+','), ']');
     } else lines.push(head+literal(v.value));
   }
+  const trigDeclAnchor = lines.length;
   const outfits = t.costumes.map(
     (c, i) =>
       `[preload("res://${c.file}"), ${literal(c.rotationCenterX ?? 0)}, ${literal(c.rotationCenterY ?? 0)}, ${literal(c.bitmapResolution || 1)}, ${literal(c.name)}, ${c.dataFormat.toLowerCase()==='svg'}]`,
@@ -1216,9 +1403,197 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       }
       lines.push('        '+finish(), '    clock.hot_fallbacks += 1');
     }
-    stack(s.event === 'event_whengreaterthan' && scheduled ? s.body.slice(1) : s.body);
+    function emitTrigCachePrelude(cache: Map<string, TrigCacheSpec>, indent = '    ') {
+      for (const spec of cache.values()) {
+        const vExpr = ref(spec.variable);
+        const aExpr = types?.stable(t, spec.variable) ? vExpr : `number(${vExpr})`;
+        const aTmp = `_ta_${spec.slot}`;
+        lines.push(`${indent}var ${aTmp}: float = ${aExpr}`);
+        lines.push(`${indent}if ${aTmp} != _trig_ang_${spec.slot}:`);
+        lines.push(`${indent}    _trig_ang_${spec.slot} = ${aTmp}`);
+        if (spec.nativeTrig) {
+          lines.push(`${indent}    var _tr_${spec.slot} := deg_to_rad(${aTmp})`);
+          lines.push(`${indent}    _trig_cos_${spec.slot} = cos(_tr_${spec.slot})`);
+          lines.push(`${indent}    _trig_sin_${spec.slot} = sin(_tr_${spec.slot})`);
+        } else {
+          lines.push(`${indent}    _trig_cos_${spec.slot} = scratch_cos(${aTmp})`);
+          lines.push(`${indent}    _trig_sin_${spec.slot} = scratch_sin(${aTmp})`);
+        }
+      }
+    }
+    let bodyToEmit = s.event === 'event_whengreaterthan' && scheduled ? s.body.slice(1) : s.body;
+    if (liftPlan.enabled && !probe && s.variant && liftPlan.positioners.has(s.variant)) {
+      const isNativeTrig = (node: any) => Boolean(
+        operatorMap && operators.functionMode === 'trial' && operators.proven.has(operatorMap.nodes.get(node))
+      );
+      const rawCache = findTrigCacheVars(s.body, isNativeTrig);
+      if (rawCache.size) {
+        const allocated = new Map<string, TrigCacheSpec>();
+        for (const [k, spec] of rawCache) {
+          nextTrigSlot++;
+          const slot = nextTrigSlot;
+          allocated.set(k, { ...spec, slot });
+          trigCacheDecls.push(
+            `var _trig_ang_${slot}: float = NAN`,
+            `var _trig_cos_${slot}: float = 1.0`,
+            `var _trig_sin_${slot}: float = 0.0`,
+          );
+        }
+        trigCacheByProc.set(s.variant, allocated);
+        activeTrigCache = allocated;
+        emitTrigCachePrelude(allocated);
+      }
+    }
+    if (liftPlan.enabled && !probe && s.variant && liftPlan.deadInitialTurns.has(s.variant)) {
+      const dirConst = liftPlan.deadInitialTurns.get(s.variant)!;
+      lines.push(`    if clock.renderer_semantics and clock.renderer_fencing: turn_to(${literal(dirConst)})`);
+      foldedInitialDir = dirConst;
+      bodyToEmit = bodyToEmit.slice(1);
+    }
+    stack(bodyToEmit);
+    foldedInitialDir = null;
+    activeTrigCache = null;
     if (probe) capture(s.variant ? 'exit' : 'done');
     if (s.variant && !commands.has(s.variant)) lines.push('    return ""');
+  }
+  // Emit lifted position-only (__pos) and segment-direct (__seg) procedure
+  // variants on demand, each guarded by a runtime renderer_fencing fallback.
+  if (liftPlan.enabled && !probe) {
+    const needPosSeg = new Set<string>();
+    const needPosSegVis = new Set<string>();
+    for (const mvVar of liftPlan.usedSegVariants) {
+      const mv = liftPlan.movers.get(mvVar);
+      if (mv) needPosSeg.add(mv.positionerVariant);
+    }
+    for (const mvVar of liftPlan.usedSegVisVariants) {
+      const mv = liftPlan.movers.get(mvVar);
+      if (mv) needPosSegVis.add(mv.positionerVariant);
+    }
+    for (const posVar of liftPlan.usedPosVariants) {
+      const s = procs.get(posVar);
+      const info = liftPlan.positioners.get(posVar);
+      if (!s || !info) continue;
+      owner = s;
+      exprEmit = null;
+      current = s.id;
+      const argName = symbols();
+      params = s.args.map((a, i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
+      const sigParams = [...(context(s.variant) ? ['_ctx'] : []), ...params.map((p, i) => p + (numericArg(s.variant, i) ? ': float' : ': Variant'))].join(', ');
+      const callArgs = [...(context(s.variant) ? ['_ctx'] : []), ...params].join(', ');
+      const variantsToEmit: [string, string, boolean, string[]][] = [
+        ['__pos', 'set_xy_fast', true, [`        ${s.fn}(${callArgs})`, '        return']],
+      ];
+      if (needPosSeg.has(posVar)) {
+        variantsToEmit.push(['__seg', 'pen_draw_segment_from_current', true, [
+          '        pen_down()',
+          `        ${s.fn}(${callArgs})`,
+          '        pen_up()',
+          '        return',
+        ]]);
+      }
+      if (needPosSegVis.has(posVar)) {
+        variantsToEmit.push(['__seg_vis', 'pen_draw_segment_from_current', false, [
+          '        pen_down()',
+          `        ${s.fn}(${callArgs})`,
+          '        pen_up()',
+          '        return',
+        ]]);
+      }
+      for (const [suffix, posFn, skipVis, fallbackLines] of variantsToEmit) {
+        lines.push('', `func ${s.fn}${suffix}(${sigParams}) -> void:`);
+        lines.push('    if clock.renderer_semantics and clock.renderer_fencing:');
+        lines.push(...fallbackLines);
+        const cache = trigCacheByProc.get(posVar) || null;
+        if (cache) {
+          activeTrigCache = cache;
+          for (const spec of cache.values()) {
+            const vExpr = ref(spec.variable);
+            const aExpr = types?.stable(t, spec.variable) ? vExpr : `number(${vExpr})`;
+            const aTmp = `_ta_${spec.slot}`;
+            lines.push(`    var ${aTmp}: float = ${aExpr}`);
+            lines.push(`    if ${aTmp} != _trig_ang_${spec.slot}:`);
+            lines.push(`        _trig_ang_${spec.slot} = ${aTmp}`);
+            if (spec.nativeTrig) {
+              lines.push(`        var _tr_${spec.slot} := deg_to_rad(${aTmp})`);
+              lines.push(`        _trig_cos_${spec.slot} = cos(_tr_${spec.slot})`);
+              lines.push(`        _trig_sin_${spec.slot} = sin(_tr_${spec.slot})`);
+            } else {
+              lines.push(`        _trig_cos_${spec.slot} = scratch_cos(${aTmp})`);
+              lines.push(`        _trig_sin_${spec.slot} = scratch_sin(${aTmp})`);
+            }
+          }
+        }
+        positionFnOverride = posFn;
+        skipVisualInVariant = skipVis;
+        skipStampIfIndex = info.stampIfIndex;
+        let bodyToEmit = s.body;
+        if (!skipVis && liftPlan.deadInitialTurns.has(posVar)) {
+          foldedInitialDir = liftPlan.deadInitialTurns.get(posVar)!;
+          bodyToEmit = s.body.slice(1);
+        }
+        stack(bodyToEmit);
+        foldedInitialDir = null;
+        positionFnOverride = null;
+        skipVisualInVariant = false;
+        skipStampIfIndex = -1;
+        activeTrigCache = null;
+      }
+    }
+    for (const mvVar of liftPlan.usedSegVariants) {
+      const s = procs.get(mvVar);
+      const mv = liftPlan.movers.get(mvVar);
+      if (!s || !mv) continue;
+      owner = s;
+      exprEmit = null;
+      current = s.id;
+      const argName = symbols();
+      params = s.args.map((a, i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
+      const sigParams = [...(context(s.variant) ? ['_ctx'] : []), ...params.map((p, i) => p + (numericArg(s.variant, i) ? ': float' : ': Variant'))].join(', ');
+      lines.push('', `func ${s.fn}__seg(${sigParams}) -> void:`);
+      // Emit all leading var.set statements normally, then call positioner__seg.
+      if (mv.callIndex > 0) stack(s.body.slice(0, mv.callIndex));
+      const callBlock = s.body[mv.callIndex];
+      exprEmit = (line) => lines.push('    ' + line);
+      lines.push('    ' + procCall(callBlock.inputs, false, '__seg'));
+      exprEmit = null;
+    }
+    for (const mvVar of liftPlan.usedSegVisVariants) {
+      const s = procs.get(mvVar);
+      const mv = liftPlan.movers.get(mvVar);
+      if (!s || !mv) continue;
+      owner = s;
+      exprEmit = null;
+      current = s.id;
+      const argName = symbols();
+      params = s.args.map((a, i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
+      const sigParams = [...(context(s.variant) ? ['_ctx'] : []), ...params.map((p, i) => p + (numericArg(s.variant, i) ? ': float' : ': Variant'))].join(', ');
+      lines.push('', `func ${s.fn}__seg_vis(${sigParams}) -> void:`);
+      if (mv.callIndex > 0) stack(s.body.slice(0, mv.callIndex));
+      const callBlock = s.body[mv.callIndex];
+      exprEmit = (line) => lines.push('    ' + line);
+      lines.push('    ' + procCall(callBlock.inputs, false, '__seg_vis'));
+      exprEmit = null;
+    }
+    for (const mvVar of liftPlan.usedMoverPosVariants) {
+      const s = procs.get(mvVar);
+      const mv = liftPlan.movers.get(mvVar);
+      if (!s || !mv) continue;
+      owner = s;
+      exprEmit = null;
+      current = s.id;
+      const argName = symbols();
+      params = s.args.map((a, i) => aliases?.procedures.get(s.variant)?.args?.[i] || argName('arg_', a));
+      const sigParams = [...(context(s.variant) ? ['_ctx'] : []), ...params.map((p, i) => p + (numericArg(s.variant, i) ? ': float' : ': Variant'))].join(', ');
+      lines.push('', `func ${s.fn}__pos(${sigParams}) -> void:`);
+      if (mv.callIndex > 0) stack(s.body.slice(0, mv.callIndex));
+      const callBlock = s.body[mv.callIndex];
+      exprEmit = (line) => lines.push('    ' + line);
+      lines.push('    ' + procCall(callBlock.inputs, false, '__pos'));
+      exprEmit = null;
+    }
+  }
+  if (trigCacheDecls.length) {
+    lines.splice(trigDeclAnchor, 0, ...trigCacheDecls);
   }
   if (monitorGlue.length) lines.push('', '# Runtime variable lookup, monitors and snapshots', ...monitorGlue);
   if (readability.sourceMap) lines.push('', '# Runtime event registration and clone plumbing');

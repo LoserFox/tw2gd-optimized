@@ -262,10 +262,15 @@ var style: String:
 		style = value
 		if _setup_complete and visible: clock.mark_redraw()
 var _costume_indices := {}
+var _size_cache_costume := -1
+var _size_cache_input := NAN
+var _size_cache_output := NAN
+var _size_cache_fencing := false
 var outfits: Array = []:
 	set(value):
 		outfits = value
 		_costume_indices.clear()
+		_size_cache_costume = -1
 		if sprite:
 			sprite.invalidate_cache()
 
@@ -313,6 +318,8 @@ func refresh() -> void:
 		return
 	var outfit: Array = outfits[costume]
 	sprite.apply_costume(self, outfit, costume)
+	if visible and sprite._material_dirty:
+		sprite.flush_material(self)
 	if sprite.texture == null:
 		return
 	scale = Vector2.ONE * size_percent / (100.0 * outfit[3])
@@ -323,6 +330,8 @@ func move_steps(distance: float) -> void:
 
 func turn_to(angle: float) -> void:
 	if is_finite(angle):
+		if angle == heading and angle > -180.0 and angle <= 180.0:
+			return
 		heading = fposmod(angle + 179.0, 360.0) - 179.0
 
 func switch_costume(value: Variant, known_index := -1) -> void:
@@ -332,11 +341,13 @@ func switch_costume(value: Variant, known_index := -1) -> void:
 		var label: String = value if value is String else text_of(value)
 		# The editor may have reordered the generated costume library.
 		if known_index >= 0 and known_index < outfits.size() and outfits[known_index][4] == label:
-			costume = known_index
+			if costume != known_index:
+				costume = known_index
 			return
 		var named := _costume_index(label)
 		if named >= 0:
-			costume = named
+			if costume != named:
+				costume = named
 			return
 		if value == "next costume" or value == "previous costume":
 			costume = posmod(costume + (1 if value == "next costume" else -1), outfits.size())
@@ -382,6 +393,9 @@ func fenced_position(x: float, y: float) -> Array:
 func set_sprite_size(value: float) -> void:
 	if self == stage: return
 	if clock.renderer_semantics and not outfits.is_empty():
+		if _size_cache_costume == costume and _size_cache_input == value and _size_cache_fencing == clock.renderer_fencing and size_percent == _size_cache_output:
+			return
+		var raw_input := value
 		var outfit: Array = outfits[costume]
 		# Use the same resolved texture as apply_costume while this costume
 		# is active. Unrendered costume changes must resolve the new size.
@@ -397,12 +411,20 @@ func set_sprite_size(value: float) -> void:
 			var minimum := minf(1, maxf(5 / width, 5 / height)) if clock.renderer_fencing else 0.0
 			var maximum := minf(1.5 * clock.stage_width / width, 1.5 * clock.stage_height / height) if clock.renderer_fencing else INF
 			value = clampf(value / 100, minimum, maximum) * 100
-	size_percent = value
+		_size_cache_costume = costume
+		_size_cache_input = raw_input
+		_size_cache_output = value
+		_size_cache_fencing = clock.renderer_fencing
+	if size_percent != value:
+		size_percent = value
 
 func set_sprite_visible(value: bool) -> void:
 	if self == stage: return
 	visible = value
-	if value: clock.mark_redraw()
+	if value:
+		if sprite and sprite._material_dirty:
+			sprite.flush_material(self)
+		clock.mark_redraw()
 
 func key_pressed(key: Variant) -> bool:
 	var key_name := text_of(key).to_lower()
@@ -462,6 +484,60 @@ func pen_legacy(value: float, hue: bool, relative: bool) -> void:
 
 func pen_stamp() -> void:
 	_ensure_pen().stamp(self)
+
+func set_xy_fast(x: float, y: float) -> void:
+	if _setup_complete and self == stage: return
+	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
+		set_xy(x, y)
+		return
+	var previous := Vector2(scratch_x, scratch_y)
+	_moving_pair = true
+	scratch_x = x
+	scratch_y = y
+	_moving_pair = false
+	if pen_comp and pen_comp.pen_is_down:
+		pen_comp.move(self, previous)
+	elif clock and visible:
+		clock.mark_redraw()
+
+func pen_draw_segment(x0: float, y0: float, x1: float, y1: float) -> void:
+	if _setup_complete and self == stage: return
+	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
+		set_xy(x0, y0)
+		pen_down()
+		set_xy(x1, y1)
+		pen_up()
+		return
+	_moving_pair = true
+	scratch_x = x1
+	scratch_y = y1
+	_moving_pair = false
+	if pen_comp:
+		pen_comp.pen_is_down = false
+	_ensure_pen().draw_segment(self, Vector2(x0, y0), Vector2(x1, y1))
+
+func pen_draw_segment_from_current(x1: float, y1: float) -> void:
+	pen_draw_segment(scratch_x, scratch_y, x1, y1)
+
+func pen_draw_segments(segments: PackedVector2Array) -> void:
+	var n := segments.size()
+	if n < 2 or (_setup_complete and self == stage):
+		return
+	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
+		var i := 0
+		while i + 1 < n:
+			set_xy(segments[i].x, segments[i].y)
+			pen_down()
+			set_xy(segments[i + 1].x, segments[i + 1].y)
+			pen_up()
+			i += 2
+		return
+	var last := segments[n - 1]
+	_moving_pair = true
+	scratch_x = last.x
+	scratch_y = last.y
+	_moving_pair = false
+	_ensure_pen().draw_segments(self, segments)
 
 func set_sound_effect(effect: String, value: float, relative: bool) -> void:
 	_ensure_audio().set_sound_effect(effect, value, relative)

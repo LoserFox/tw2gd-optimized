@@ -311,6 +311,30 @@ func stroke(start: Vector2, finish: Vector2, diameter: float, ink: Color) -> voi
 	if not headless:
 		pending.append([0, start + origin, finish + origin, diameter, ink])
 
+func draw_segment(start: Vector2, finish: Vector2, diameter: float, ink: Color) -> void:
+	stroke(start, finish, diameter, ink)
+
+func draw_segments(segments: PackedVector2Array, diameter: float, ink: Color) -> void:
+	var n := segments.size()
+	if n < 2:
+		return
+	has_ink = true
+	_invalidate_gpu_cache()
+	var offset := 0.5 if diameter == 1.0 or diameter == 3.0 else 0.0
+	var origin := Vector2(stage_width / 2.0 + offset, stage_height / 2.0 - offset)
+	if cpu_ink or trace_enabled:
+		var i := 0
+		while i + 1 < n:
+			stroke(segments[i], segments[i + 1], diameter, ink)
+			i += 2
+		return
+	if not headless:
+		var shifted := PackedVector2Array()
+		shifted.resize(n)
+		for i in n:
+			shifted[i] = segments[i] + origin
+		pending.append([2, shifted, diameter, ink])
+
 func stamp(actor: Node2D) -> void:
 	if not actor.texture:
 		return
@@ -513,6 +537,15 @@ func _build_draw_list() -> void:
 	for cmd in pending:
 		if cmd[0] == 0:
 			_batch_stroke(cmd[1], cmd[2], cmd[3], cmd[4])
+		elif cmd[0] == 2:
+			var segs: PackedVector2Array = cmd[1]
+			var diam: float = cmd[2]
+			var col: Color = cmd[3]
+			var i := 0
+			var n := segs.size()
+			while i + 1 < n:
+				_batch_stroke(segs[i], segs[i + 1], diam, col)
+				i += 2
 		else:
 			var params: Array = cmd[8]
 			var is_warp: bool = not params.is_empty() and (
