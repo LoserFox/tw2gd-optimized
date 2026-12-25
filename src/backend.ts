@@ -429,9 +429,11 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     return (global ? 'stage.' : '') + ident;
   }
   let exprEmit;
-  let reuseCache = new Map<string, {name:string, deps:Set<string>, lists:Set<string>, arg:boolean}>();
+  type ListAccessKey = { listId: string; baseKey: string; offset: number };
+  let reuseCache = new Map<string, {name:string, deps:Set<string>, lists:Set<string>, arg:boolean, listAccess?:ListAccessKey|null}>();
   let reuseCounts = new Map<string, number>();
   let reuseActive = false;
+  let inShortCircuit = false;
   let loopTemps = new Map<string, string>();
   let stepperMode = false;
   const finish = () => stepperMode ? 'return false' : (owner.variant && !commands.has(owner.variant) ? 'return ""' : 'return');
@@ -452,11 +454,56 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   // cache entries depending on that variable or list.
   const pureOps = new Set(['op.add','op.subtract','op.multiply','op.divide','op.mod','op.round',
     'op.mathop','op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.ln','op.log',
-    'op.e^','op.10^','op.sqrt','op.abs','op.floor','op.ceiling','cast.toNumber',
+    'op.e^','op.10^','op.sqrt','op.abs','op.floor','op.ceiling','cast.toNumber','cast.toInteger',
     'cast.toString','op.letterOf','op.join']);
   const costlyOps = new Set(['op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.ln',
     'op.log','op.e^','op.10^','op.sqrt','op.mathop']);
   const midOps = new Set(['op.divide','op.mod','op.letterOf','cast.toString']);
+  function constFiniteNum(n: any): number | null {
+    if (!n || typeof n !== 'object') return null;
+    const raw = n.opcode === 'cast.toNumber' ? n.inputs?.target : n;
+    if (!raw || raw.opcode !== 'constant') return null;
+    const v = raw.inputs?.value;
+    if (typeof v === 'number') return Number.isFinite(v) && Math.abs(v) < 1e15 ? v : null;
+    const s = finiteStringConst(v);
+    return s !== null && Math.abs(s) < 1e15 ? s : null;
+  }
+  function parseListOffset(idxNode: any): { baseKey: string; offset: number } | null {
+    if (!idxNode || typeof idxNode !== 'object') return null;
+    const raw = idxNode.opcode === 'cast.toNumber' ? idxNode.inputs?.target : idxNode;
+    if (!raw || typeof raw !== 'object') return null;
+    const kc = constFiniteNum(raw);
+    if (kc !== null) return { baseKey: '', offset: kc };
+    if (raw.opcode === 'op.add') {
+      const lc = constFiniteNum(raw.inputs?.left);
+      const rc = constFiniteNum(raw.inputs?.right);
+      if (rc !== null && pureInfoOf(raw.inputs.left)) {
+        const lRaw = raw.inputs.left.opcode === 'cast.toNumber' ? raw.inputs.left.inputs.target : raw.inputs.left;
+        return { baseKey: canonical(lRaw), offset: rc };
+      }
+      if (lc !== null && pureInfoOf(raw.inputs.right)) {
+        const rRaw = raw.inputs.right.opcode === 'cast.toNumber' ? raw.inputs.right.inputs.target : raw.inputs.right;
+        return { baseKey: canonical(rRaw), offset: lc };
+      }
+    } else if (raw.opcode === 'op.subtract') {
+      const rc = constFiniteNum(raw.inputs?.right);
+      if (rc !== null && pureInfoOf(raw.inputs.left)) {
+        const lRaw = raw.inputs.left.opcode === 'cast.toNumber' ? raw.inputs.left.inputs.target : raw.inputs.left;
+        return { baseKey: canonical(lRaw), offset: -rc };
+      }
+    }
+    if (pureInfoOf(raw)) return { baseKey: canonical(raw), offset: 0 };
+    return null;
+  }
+  function listAccessOf(node: any): ListAccessKey | null {
+    if (!node || typeof node !== 'object') return null;
+    const raw = node.opcode === 'cast.toNumber' ? node.inputs?.target : node;
+    if (!raw || raw.opcode !== 'list.get') return null;
+    const listId = raw.inputs?.list ? String(raw.inputs.list.id) : null;
+    if (!listId) return null;
+    const off = parseListOffset(raw.inputs?.index);
+    return off ? { listId, baseKey: off.baseKey, offset: off.offset } : null;
+  }
   function pureInfo(node, deps = new Set<string>(), state = {arg:false, global:false, lists:new Set<string>()}) {
     if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
     const op = node.opcode;
@@ -487,7 +534,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       return {weight};
     }
     if (!pureOps.has(op)) return null;
-    let weight = op === 'cast.toNumber' ? 0 : costlyOps.has(op) ? 3 : midOps.has(op) ? 2 : 1;
+    let weight = (op === 'cast.toNumber' || op === 'cast.toInteger') ? 0 : costlyOps.has(op) ? 3 : midOps.has(op) ? 2 : 1;
     for (const value of Object.values(node.inputs || {})) {
       const child = pureInfo(value, deps, state);
       if (!child) return null;
@@ -519,6 +566,19 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       if (value.opcode) {
         const info = pureInfoOf(value);
         if (info) counts.set(info.key, (counts.get(info.key) || 0) + 1);
+        if (value.opcode === 'procedures.call' && Array.isArray(value.inputs?.arguments)) {
+          const flags = numericUse.get(value.inputs.variant);
+          if (flags) {
+            for (let i = 0; i < value.inputs.arguments.length; i++) {
+              const arg = value.inputs.arguments[i];
+              if (flags[i] && arg?.opcode === 'list.get') {
+                const synth = { opcode: 'cast.toNumber', inputs: { target: arg } };
+                const sInfo = pureInfoOf(synth);
+                if (sInfo) counts.set(sInfo.key, (counts.get(sInfo.key) || 0) + 1);
+              }
+            }
+          }
+        }
         if (value.opcode === 'control.if') {
           walk(value.inputs?.condition);
           for (const b of value.inputs?.whenTrue?.blocks || []) walk(b);
@@ -659,7 +719,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       if ([...info.deps].some(id => effects.written.has(id))) continue;
       if ([...info.lists].some(id => effects.listsWritten.has(id))) continue;
       const mayRunOthers = yields || effects.unsafe;
-      if (mayRunOthers && (info.global || info.lists.size || effects.unknown)) continue;
+      if (mayRunOthers && (info.global || info.lists.size)) continue;
+      if (effects.unknown && info.global) continue;
       if (kept.some(parent => parent.includes(key))) continue;
       kept.push(key);
       result.push({key, node, info});
@@ -679,8 +740,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if (folded !== null) return literal(folded);
         }
         if (arg.opcode === 'list.get' && isStaticFloat(arg.inputs?.index, true)) {
-          const fused = `list_get_num(${ref(arg.inputs.list)}, ${expr(arg.inputs.index)})`;
-          return capture ? freeze(fused) : fused;
+          const fused = expr({ opcode: 'cast.toNumber', inputs: { target: arg } });
+          return capture ? freeze(fused, 'float') : fused;
         }
         const value = capture ? freeze(expr(arg)) : expr(arg);
         if (isNonNaNFloat(arg, true)) return value;
@@ -772,7 +833,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       if (hit) return hit.name;
       // A cheap expression shared many times is worth one temp; an expensive
       // one only needs a second use. Compare the saved work, not just weight.
-      if (info.weight * ((reuseCounts.get(info.key) || 0) - 1) >= 2) {
+      if (!inShortCircuit && info.weight * ((reuseCounts.get(info.key) || 0) - 1) >= 2) {
         const source = rawExpr(node);
         // Never emit a redundant alias temp for an already-trivial identifier or literal.
         if (/^[A-Za-z0-9_.\u0080-\uffff]+$/.test(source)) return source;
@@ -784,7 +845,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         if (isStaticFloat(node, false)) tempFloat.add(temp);
         if (isNonNaNFloat(node, false)) tempNonNaN.add(temp);
         if (isStr) tempString.add(temp);
-        reuseCache.set(info.key, {name:temp, deps:info.deps, lists:info.lists, arg:info.arg});
+        reuseCache.set(info.key, {name:temp, deps:info.deps, lists:info.lists, arg:info.arg, listAccess: listAccessOf(node)});
         return temp;
       }
     }
@@ -941,6 +1002,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           return `${helper}(${operand(a.left)}, ${operand(a.right)})`;
         }
       }
+      if (op === 'op.and' || op === 'op.or') {
+        const lx = expr(a.left);
+        const prevSC = inShortCircuit;
+        inShortCircuit = true;
+        const rx = expr(a.right);
+        inShortCircuit = prevSC;
+        return `(${lx} ${infix[op]} ${rx})`;
+      }
       return `(${expr(a.left)} ${infix[op]} ${expr(a.right)})`;
     }
     const cmp = { 'op.less': '<', 'op.greater': '>', 'op.equals': '==' };
@@ -1019,7 +1088,16 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if(target.opcode==='constant' && finiteStringConst(target.inputs.value) !== null) return literal(finiteStringConst(target.inputs.value));
           if(target.opcode==='cast.toNumber')return expr(target);
           if(isNonNaNFloat(target, false)) return expr(target);
-          if(target.opcode==='list.get' && isStaticFloat(target.inputs?.index, true)) return `list_get_num(${ref(target.inputs.list)}, ${expr(target.inputs.index)})`;
+          if(target.opcode==='list.get' && isStaticFloat(target.inputs?.index, true)) {
+            const lstRef = ref(target.inputs.list);
+            const idxRaw = expr(target.inputs.index);
+            if (exprEmit && reuseActive && !inShortCircuit) {
+              const idxVar = /^[A-Za-z_][A-Za-z0-9_]*$/.test(idxRaw) ? idxRaw : freeze(idxRaw, 'float');
+              const lv = freeze(`(${lstRef}[floori(${idxVar}) - 1] if ${idxVar} >= 1.0 and ${idxVar} < float(${lstRef}.size()) + 1.0 else 0.0)`);
+              return `((0.0 if is_nan(${lv}) else ${lv}) if ${lv} is float else number(${lv}))`;
+            }
+            return `list_get_num(${lstRef}, ${idxRaw})`;
+          }
           if(target.opcode==='var.get' && types?.stable(t,target.inputs.variable))return expr(target);
           if(target.type && (target.type&~InputType.NUMBER)===0 && ['cast.toInteger','op.length','list.length','list.indexOf','op.abs','op.floor','op.ceiling','op.round','op.add','op.subtract','op.multiply','op.divide','op.mod','op.random','op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.sqrt','op.ln','op.log','op.e^','op.10^','motion.x','motion.y','motion.direction','looks.size','looks.costumeNumber','looks.backdropNumber','timer.get'].includes(target.opcode))return expr(target);
         }
@@ -1033,6 +1111,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if (tempNonNaN.has(v)) return v;
           if (isSimpleRead(a.target) || /^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) {
             return `(0.0 if is_nan(${v}) else ${v})`;
+          }
+          if (exprEmit && reuseActive && !inShortCircuit) {
+            const ft = freeze(v, 'float');
+            return `(0.0 if is_nan(${ft}) else ${ft})`;
           }
           return `number(${v})`;
         }
@@ -1309,7 +1391,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       const tName = name('inl_', 'arg');
       if (calleeNum) {
         if (arg.opcode === 'list.get' && isStaticFloat(arg.inputs?.index, true)) {
-          emit(`var ${tName}: float = list_get_num(${ref(arg.inputs.list)}, ${expr(arg.inputs.index)})`);
+          const val = expr({ opcode: 'cast.toNumber', inputs: { target: arg } });
+          emit(`var ${tName}: float = ${val}`);
         } else {
           const val = expr(arg);
           if (isNonNaNFloat(arg, true)) {
@@ -1749,18 +1832,27 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             !readsPoseState(bSz.inputs, false) &&
             !readsPoseState(bCos.inputs, false)) {
           let stampExpr = 'false';
+          let postSize = false;
           let consumed = 4;
           const b4 = blocks[index + 4];
-          if (b4?.opcode === 'pen.stamp') {
+          if (b4?.opcode === 'looks.setSize' &&
+              pureInfoOf(bSz.inputs.size) &&
+              canonical(b4.inputs.size) === canonical(bSz.inputs.size) &&
+              !readsPoseState(b4.inputs, false)) {
+            postSize = true;
+            consumed = 5;
+          }
+          const bStamp = blocks[index + consumed];
+          if (bStamp?.opcode === 'pen.stamp') {
             stampExpr = 'true';
-            consumed = 5;
-          } else if (b4?.opcode === 'control.if' &&
-              !b4.inputs.whenFalse?.blocks?.length &&
-              b4.inputs.whenTrue?.blocks?.length === 1 &&
-              b4.inputs.whenTrue.blocks[0].opcode === 'pen.stamp' &&
-              !readsPoseState(b4.inputs.condition, false)) {
-            stampExpr = expr(b4.inputs.condition);
-            consumed = 5;
+            consumed += 1;
+          } else if (bStamp?.opcode === 'control.if' &&
+              !bStamp.inputs.whenFalse?.blocks?.length &&
+              bStamp.inputs.whenTrue?.blocks?.length === 1 &&
+              bStamp.inputs.whenTrue.blocks[0].opcode === 'pen.stamp' &&
+              !readsPoseState(bStamp.inputs.condition, false)) {
+            stampExpr = expr(bStamp.inputs.condition);
+            consumed += 1;
           }
           const reuseWasActive = reuseActive;
           reuseActive = false;
@@ -1808,7 +1900,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const szStr = expr(bSz.inputs.size);
           const cosStr = expr(bCos.inputs.costume);
           const hint = costumeHint(bCos.inputs.costume);
-          emit(`set_pose(${xStr}, ${yStr}, ${dirStr}, ${szStr}, ${cosStr}, ${hint === undefined ? -1 : hint}, ${stampExpr})`);
+          emit(`set_pose(${xStr}, ${yStr}, ${dirStr}, ${szStr}, ${cosStr}, ${hint === undefined ? -1 : hint}, ${stampExpr}${postSize ? ', true' : ''})`);
           index += consumed - 1;
           continue;
         }
@@ -2090,12 +2182,93 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               if (isStr) tempString.add(temp);
               loopTemps.set(hoist.key, temp);
             }
+          const loopEff = loopEffects(a.do.blocks);
+          // Hoist loop-invariant variable trig syncs needed by inlineable callees inside the loop.
+          if (!willYield && !loopEff.unsafe) {
+            const seenVariants = new Set<string>();
+            const collectLoopCalleeTrig = (blks: any[], cDepth: number) => {
+              if (cDepth > MAX_INLINE_DEPTH) return;
+              for (const blk of blks || []) {
+                if (blk.opcode === 'procedures.call') {
+                  const v = blk.inputs?.variant;
+                  const cp = v ? procs.get(v) : null;
+                  if (cp && !seenVariants.has(v) && canInlineProc(cp, '')) {
+                    seenVariants.add(v);
+                    const cTrig = trigCacheByProc.get(v);
+                    if (cTrig) {
+                      for (const [tk, spec] of cTrig) {
+                        if (!spec.afterBlock && (spec.kind === 'var' || spec.kind === 'sub90_var') &&
+                            spec.variable && !loopEff.written.has(String(spec.variable.id))) {
+                          if (!activeTrigCache) activeTrigCache = new Map();
+                          if (!activeTrigCache.has(tk)) {
+                            emitTrigSpecPrelude(spec, indent);
+                            activeTrigCache.set(tk, spec);
+                          }
+                        }
+                      }
+                    }
+                    collectLoopCalleeTrig(cp.body, cDepth + 1);
+                  }
+                } else if (blk.opcode === 'control.if') {
+                  collectLoopCalleeTrig(blk.inputs?.whenTrue?.blocks, cDepth);
+                  collectLoopCalleeTrig(blk.inputs?.whenFalse?.blocks, cDepth);
+                }
+              }
+            };
+            collectLoopCalleeTrig(a.do.blocks, 0);
+          }
+          const bodyUsesCtxOrStop = (blks: any[]): boolean => {
+            const checkNode = (node: any): boolean => {
+              if (!node || typeof node !== 'object') return false;
+              if (Array.isArray(node)) return node.some(checkNode);
+              if (node.opcode === 'procedures.call') {
+                const cp = procs.get(node.inputs?.variant);
+                if (!cp || cp.yields || context(node.inputs.variant)) return true;
+              }
+              return Object.values(node).some(checkNode);
+            };
+            for (const blk of blks || []) {
+              const bop = blk.opcode;
+              if (bop === 'control.while' || bop === 'control.for' || bop === 'control.repeat' ||
+                  bop === 'control.wait' || bop === 'control.waitUntil' ||
+                  bop === 'control.stopScript' || bop === 'control.stopAll' ||
+                  bop === 'control.stopOther' || bop === 'control.deleteClone' ||
+                  bop === 'events.broadcastAndWait' || bop === 'sensing.askAndWait' ||
+                  bop === 'sound.playAndWait') return true;
+              if (bop === 'procedures.call') {
+                const cp = procs.get(blk.inputs?.variant);
+                if (!cp || cp.yields || context(blk.inputs.variant)) return true;
+              }
+              if (bop === 'control.if') {
+                if (checkNode(blk.inputs?.condition)) return true;
+                if (bodyUsesCtxOrStop(blk.inputs?.whenTrue?.blocks)) return true;
+                if (bodyUsesCtxOrStop(blk.inputs?.whenFalse?.blocks)) return true;
+                continue;
+              }
+              if (checkNode(blk.inputs)) return true;
+            }
+            return false;
+          };
+          const hoistRepeatFuel = b.opcode === 'control.repeat' && scheduled && owner.warp &&
+            !a.warpTimer && !willYield && !bodyUsesCtxOrStop(a.do.blocks);
+          let fuelTotalVar: string | null = null;
+          let fuelCapVar: string | null = null;
           if (b.opcode === 'control.repeat') {
             const n = a.times;
             const direct = profile.literalRepeat && n.opcode === 'constant' &&
               (n.type & ~InputType.NUMBER_WHOLE) === 0 && Number.isSafeInteger(n.inputs.value);
             const count = direct ? String(n.inputs.value) : `int(scratch_round(${expr(n)}))`;
-            emit(`for _i${depth} in range(${count}):`);
+            if (hoistRepeatFuel) {
+              fuelTotalVar = name('_rn_', String(depth));
+              fuelCapVar = name('_rf_', String(depth));
+              emit(`var ${fuelTotalVar}: int = ${count}`);
+              emit(`var ${fuelCapVar}: int = ${fuelTotalVar}`);
+              emit(`if ${fuelCapVar} > _ctx.fuel: ${fuelCapVar} = _ctx.fuel`);
+              emit(`if ${fuelCapVar} > 0: _ctx.fuel -= ${fuelCapVar}`);
+              emit(`for _i${depth} in range(${fuelCapVar}):`);
+            } else {
+              emit(`for _i${depth} in range(${count}):`);
+            }
           } else {
             if (!scheduled && (!b.yields || a.warpTimer))
               error(b.opcode, 'Unbounded warp loop needs a scheduler budget');
@@ -2110,13 +2283,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             } else emit(`while ${readability.formatData?statementExpr(expr(a.condition)):expr(a.condition)}:`);
             reuseActive = prevReuse;
           }
-          if (scheduled && owner.warp && !a.warpTimer) {
+          if (scheduled && owner.warp && !a.warpTimer && !hoistRepeatFuel) {
             emit('    _ctx.fuel -= 1');
             emit('    if _ctx.fuel < 0:');
             emit('        clock.exhaust_fuel(_ctx)');
             emit('        ' + finish());
           }
-          const loopEff = loopEffects(a.do.blocks);
           if (willYield || loopEff.unsafe || loopEff.unknown) knownFloatVars.clear();
           else for (const id of loopEff.written) knownFloatVars.delete(id);
           const savedSegBatch = activeSegBatch;
@@ -2134,6 +2306,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           } else if (scheduled ? !owner.warp : b.yields) {
             emit('    '+yieldCode);
             if (scheduled) emit('    if _ctx.stopped: '+finish());
+          }
+          if (hoistRepeatFuel) {
+            emit(`if ${fuelTotalVar} > ${fuelCapVar}:`);
+            emit('    _ctx.fuel = -1');
+            emit('    clock.exhaust_fuel(_ctx)');
+            emit('    ' + finish());
           }
           if (batchVar) emit(`pen_draw_segments(${batchVar})`);
             loopTemps = savedTemps;
@@ -2312,7 +2490,15 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           emit(`list_insert(${ref(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
           break;
         case 'list.replace':
-          emit(`list_replace(${ref(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
+          if (readability.collapseCasts && isStaticFloat(a.index, true) && !containsReporter(b)) {
+            const lstRef = ref(a.list);
+            const idxRaw = expr(a.index);
+            const idxVar = /^[A-Za-z_][A-Za-z0-9_]*$/.test(idxRaw) ? idxRaw : freeze(idxRaw, 'float');
+            const valStr = expr(a.item);
+            emit(`if ${idxVar} >= 1.0 and ${idxVar} < float(${lstRef}.size()) + 1.0: ${lstRef}[floori(${idxVar}) - 1] = ${valStr}`);
+          } else {
+            emit(`list_replace(${ref(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
+          }
           break;
         case 'motion.changeX':
           emit(`set_x(scratch_x + ${expr(a.dx)})`);
@@ -2516,8 +2702,16 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           invalidateTrigForVar(id);
         } else if (LIST_MUTATORS.has(b.opcode)) {
           const id = String(b.inputs.list.id);
-          for (const [key, entry] of reuseCache)
-            if (entry.lists.has(id)) reuseCache.delete(key);
+          const wOff = b.opcode === 'list.replace' ? parseListOffset(b.inputs.index) : null;
+          for (const [key, entry] of reuseCache) {
+            if (!entry.lists.has(id)) continue;
+            if (wOff && entry.listAccess && entry.listAccess.listId === id &&
+                entry.listAccess.baseKey === wOff.baseKey &&
+                Math.abs(entry.listAccess.offset - wOff.offset) >= 1) {
+              continue;
+            }
+            reuseCache.delete(key);
+          }
         } else if (b.opcode === 'procedures.call') {
           invalidateReuseForCall(a.variant);
           invalidateTrigForEffects(procEffects.get(a.variant));
@@ -2525,6 +2719,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const ifEff = loopEffects([...(a.whenTrue?.blocks || []), ...(a.whenFalse?.blocks || [])]);
           invalidateReuseForEffects(ifEff);
           invalidateTrigForEffects(ifEff);
+        } else if ((b.opcode === 'control.repeat' || b.opcode === 'control.while' || b.opcode === 'control.for') &&
+                   !(scheduled ? !owner.warp : b.yields) && !a.warpTimer) {
+          const lEff = loopEffects(a.do?.blocks);
+          if (b.opcode === 'control.for' && a.variable) lEff.written.add(String(a.variable.id));
+          invalidateReuseForEffects(lEff);
+          invalidateTrigForEffects(lEff);
         } else if (b.opcode && (b.opcode.startsWith('motion.') || b.opcode.startsWith('looks.') || b.opcode.startsWith('pen.') || b.opcode === 'noop')) {
           // Pure visual/motion/pen operations never mutate Scratch variables or lists.
         } else {

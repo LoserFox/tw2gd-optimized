@@ -423,7 +423,7 @@ func set_xy(x: float, y: float) -> void:
 		if visible and clock:
 			clock.mark_redraw()
 
-func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Variant, known_index: int = -1, do_stamp: bool = false) -> void:
+func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Variant, known_index: int = -1, do_stamp: bool = false, post_size: bool = false) -> void:
 	if _setup_complete and self == stage:
 		switch_costume(costume_val, known_index)
 		if do_stamp:
@@ -432,8 +432,12 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
 		set_xy(x, y)
 		turn_to(angle)
-		set_sprite_size(percent)
-		switch_costume(costume_val, known_index)
+		if post_size:
+			switch_costume(costume_val, known_index)
+			set_sprite_size(percent)
+		else:
+			set_sprite_size(percent)
+			switch_costume(costume_val, known_index)
 		if do_stamp:
 			pen_stamp()
 		return
@@ -457,15 +461,16 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 		size_percent = percent
 	if not outfits.is_empty():
 		if costume_val is String:
-			if costume < 0 or costume >= outfits.size() or outfits[costume][4] != costume_val:
-				if known_index >= 0 and known_index < outfits.size() and outfits[known_index][4] == costume_val:
-					costume = known_index
+			if known_index >= 0 and costume == known_index:
+				pass
+			elif known_index >= 0 and known_index < outfits.size() and outfits[known_index][4] == costume_val:
+				costume = known_index
+			elif costume < 0 or costume >= outfits.size() or outfits[costume][4] != costume_val:
+				var named: int = _costume_index(costume_val)
+				if named >= 0:
+					costume = named
 				else:
-					var named: int = _costume_index(costume_val)
-					if named >= 0:
-						costume = named
-					else:
-						switch_costume(costume_val, known_index)
+					switch_costume(costume_val, known_index)
 		else:
 			switch_costume(costume_val, known_index)
 	if visible and clock:
