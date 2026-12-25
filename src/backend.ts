@@ -1197,6 +1197,11 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         }
         return `number(${expr(a.target)})`;
       case 'cast.toString':
+        if (isStaticString(a.target)) return expr(a.target);
+        if (readability.collapseCasts && operators.mode !== 'probe' && isSimpleRead(a.target) && !isStaticFloat(a.target, false)) {
+          const v = expr(a.target);
+          return `(${v} if ${v} is String else text_of(${v}))`;
+        }
         return `text_of(${expr(a.target)})`;
       case 'cast.toBoolean':
         return `truth(${expr(a.target)})`;
@@ -2826,9 +2831,17 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           break;
         case 'looks.setEffect':
         case 'looks.changeEffect':
-          emit(
-            `set_effect(${literal(a.effect)}, ${expr(a.value)}, ${b.opcode === 'looks.changeEffect'})`,
-          );
+          if (b.opcode === 'looks.setEffect' && a.effect === 'brightness') {
+            emit(`set_brightness(${expr(a.value)})`);
+          } else if (b.opcode === 'looks.setEffect' && a.effect === 'color') {
+            emit(`set_color_effect(${expr(a.value)})`);
+          } else if (b.opcode === 'looks.setEffect' && a.effect === 'ghost') {
+            emit(`set_ghost(${expr(a.value)})`);
+          } else {
+            emit(
+              `set_effect(${literal(a.effect)}, ${expr(a.value)}, ${b.opcode === 'looks.changeEffect'})`,
+            );
+          }
           break;
         case 'looks.clearEffects':
           emit('clear_effects()');
@@ -2846,9 +2859,23 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         case 'pen.changeSize':
           emit(`pen_size(${expr(a.size)}, ${b.opcode === 'pen.changeSize'})`);
           break;
-        case 'pen.setColor':
-          emit(`pen_color(${expr(a.color)})`);
+        case 'pen.setColor': {
+          const rawHex = a.color?.opcode === 'constant' && typeof a.color.inputs?.value === 'string'
+            ? a.color.inputs.value : null;
+          const m6 = rawHex ? /^#([0-9a-fA-F]{6})$/.exec(rawHex) : null;
+          const m3 = rawHex && !m6 ? /^#([0-9a-fA-F]{3})$/.exec(rawHex) : null;
+          if (m6 || m3) {
+            const h = m6 ? m6[1] : m3![1][0] + m3![1][0] + m3![1][1] + m3![1][1] + m3![1][2] + m3![1][2];
+            const n = parseInt(h, 16);
+            const r8 = (n >> 16) & 255;
+            const g8 = (n >> 8) & 255;
+            const b8 = n & 255;
+            emit(`pen_color_const(Color(${literal(r8 / 255)}, ${literal(g8 / 255)}, ${literal(b8 / 255)}, 1.0), ${literal(rawHex)}, ${r8}, ${g8}, ${b8})`);
+          } else {
+            emit(`pen_color(${expr(a.color)})`);
+          }
           break;
+        }
         case 'pen.setParam':
         case 'pen.changeParam':
           emit(`pen_param(${expr(a.param)}, ${expr(a.value)}, ${b.opcode === 'pen.changeParam'})`);
@@ -3118,7 +3145,18 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               `var _trig_ang_${slot}: float = NAN`,
               `var _trig_cos_${slot}: float = 1.0`,
               `var _trig_sin_${slot}: float = 0.0`,
+              `var _trig_ang_${slot}b: float = NAN`,
+              `var _trig_cos_${slot}b: float = 1.0`,
+              `var _trig_sin_${slot}b: float = 0.0`,
               `func _sync_trig_${slot}(a: float) -> void:`,
+              `    if a == _trig_ang_${slot}b:`,
+              `        var ta := _trig_ang_${slot}; _trig_ang_${slot} = _trig_ang_${slot}b; _trig_ang_${slot}b = ta`,
+              `        var tc := _trig_cos_${slot}; _trig_cos_${slot} = _trig_cos_${slot}b; _trig_cos_${slot}b = tc`,
+              `        var ts := _trig_sin_${slot}; _trig_sin_${slot} = _trig_sin_${slot}b; _trig_sin_${slot}b = ts`,
+              `        return`,
+              `    _trig_ang_${slot}b = _trig_ang_${slot}`,
+              `    _trig_cos_${slot}b = _trig_cos_${slot}`,
+              `    _trig_sin_${slot}b = _trig_sin_${slot}`,
               `    _trig_ang_${slot} = a`,
               ...(spec.nativeTrig
                 ? [`    var r := deg_to_rad(a)`, `    _trig_cos_${slot} = cos(r)`, `    _trig_sin_${slot} = sin(r)`]

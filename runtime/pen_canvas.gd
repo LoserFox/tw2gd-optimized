@@ -27,6 +27,7 @@ var pending: Array = []
 var active_items: Array[RID] = []
 var item_pool: Array[RID] = []
 var shader_pool: Array[ShaderMaterial] = []
+var shader_pool_last: Array = []
 var shader_pool_cursor := 0
 var clear_pending := true
 var in_flight := false
@@ -361,16 +362,18 @@ func _release_active_items() -> void:
 	active_items.clear()
 	shader_pool_cursor = 0
 
-func _acquire_shader_material() -> ShaderMaterial:
-	var mat: ShaderMaterial
-	if shader_pool_cursor < shader_pool.size():
-		mat = shader_pool[shader_pool_cursor]
-	else:
-		mat = ShaderMaterial.new()
+func _acquire_shader_material_idx() -> int:
+	var idx := shader_pool_cursor
+	if idx >= shader_pool.size():
+		var mat := ShaderMaterial.new()
 		mat.shader = EFFECT_SHADER
 		shader_pool.append(mat)
-	shader_pool_cursor += 1
-	return mat
+		shader_pool_last.append([NAN, NAN, NAN, NAN, NAN, NAN, NAN, Vector2(-1.0, -1.0)])
+	shader_pool_cursor = idx + 1
+	return idx
+
+func _acquire_shader_material() -> ShaderMaterial:
+	return shader_pool[_acquire_shader_material_idx()]
 
 func clear_ink() -> void:
 	has_ink = false
@@ -743,10 +746,18 @@ func _emit_standalone_stamp(cmd: Array, draw_order: int) -> int:
 	var need_shader: bool = not params.is_empty()
 	var sci := _acquire_item(draw_order)
 	if need_shader:
-		var mat := _acquire_shader_material()
+		var sidx := _acquire_shader_material_idx()
+		var mat: ShaderMaterial = shader_pool[sidx]
+		var last: Array = shader_pool_last[sidx]
 		for u_idx in 7:
-			mat.set_shader_parameter(EFFECT_UNIFORMS[u_idx], params[u_idx])
-		mat.set_shader_parameter("logical_skin_size", params[7])
+			var pv = params[u_idx]
+			if last[u_idx] != pv:
+				last[u_idx] = pv
+				mat.set_shader_parameter(EFFECT_UNIFORMS[u_idx], pv)
+		var lsz = params[7]
+		if last[7] != lsz:
+			last[7] = lsz
+			mat.set_shader_parameter("logical_skin_size", lsz)
 		RenderingServer.canvas_item_set_material(sci, mat.get_rid())
 	var tex_size := tex.get_size()
 	var pos := (-tex_size * 0.5 + off) if centered else off

@@ -607,6 +607,49 @@ func clear_speech(usage: int) -> void:
 	if speech_comp:
 		speech_comp.clear_speech(usage)
 
+func set_brightness(value: float) -> void:
+	if sprite != null:
+		var clamped := clampf(value, -100.0, 100.0)
+		if sprite._bri_eff == clamped:
+			return
+		if not visible:
+			sprite.effects["brightness"] = clamped
+			sprite._bri_eff = clamped
+			sprite._nonwarp_params_dirty = true
+			sprite._effects_zero = false
+			sprite._has_non_ghost = sprite._has_warp or sprite._hue_eff != 0.0 or clamped != 0.0
+			sprite._material_dirty = true
+			return
+	_ensure_sprite().set_effect(self, "brightness", value, false)
+
+func set_color_effect(value: float) -> void:
+	if sprite != null:
+		if sprite._hue_eff == value:
+			return
+		if not visible:
+			sprite.effects["color"] = value
+			sprite._hue_eff = value
+			sprite._nonwarp_params_dirty = true
+			sprite._effects_zero = false
+			sprite._has_non_ghost = sprite._has_warp or value != 0.0 or sprite._bri_eff != 0.0
+			sprite._material_dirty = true
+			return
+	_ensure_sprite().set_effect(self, "color", value, false)
+
+func set_ghost(value: float) -> void:
+	if sprite != null:
+		var clamped := clampf(value, 0.0, 100.0)
+		if sprite.effects["ghost"] == clamped:
+			return
+		if not visible:
+			sprite.effects["ghost"] = clamped
+			sprite._ghost_alpha = 1.0 - clamped / 100.0
+			sprite._nonwarp_params_dirty = true
+			sprite._effects_zero = false
+			sprite._material_dirty = true
+			return
+	_ensure_sprite().set_effect(self, "ghost", value, false)
+
 func set_effect(effect: String, value: float, relative := false) -> void:
 	if sprite != null and not relative:
 		if effect == "brightness":
@@ -705,6 +748,19 @@ func pen_size(value: float, relative := false) -> void:
 
 func pen_param(param: String, value: float, relative := false) -> void:
 	_ensure_pen().set_param(param, value, relative)
+
+func pen_color_const(ink: Color, hex: String, r8: int, g8: int, b8: int) -> void:
+	var pc := pen_comp
+	if pc != null:
+		if pc._last_hex_color == hex:
+			return
+		pc.pen_ink = ink
+		pc._last_hex_color = hex
+		pc._last_num_color = -1
+		pc._hsv_rgb = Vector3i(r8, g8, b8)
+		pc._hsv_dirty = true
+		return
+	_ensure_pen().set_color_const(ink, hex, r8, g8, b8)
 
 func pen_color(value: Variant) -> void:
 	if pen_comp != null:
@@ -1201,6 +1257,8 @@ static func utf16_length(text: String) -> int:
 		return 0
 	return text.to_utf16_buffer().size() / 2
 
+static var _last_bmp_text: String = ""
+
 static func letter_of(index: Variant, text: String) -> String:
 	var numeric: float = index if index is float else raw_number(index)
 	if not is_finite(numeric) or numeric < 1.0 or numeric > 9007199254740991.0:
@@ -1221,9 +1279,13 @@ static func letter_of(index: Variant, text: String) -> String:
 			return ""
 		push_error("Scratch UTF-16 lone surrogate cannot be represented by a Godot String")
 		return ""
-	# Fast path for BMP strings (no UTF-16 surrogate pairs): O(1) direct index.
-	if i < n and text.to_utf16_buffer().size() == n * 2:
-		return text[i]
+	# Fast path for BMP strings (no UTF-16 surrogate pairs): O(1) direct index with cached BMP check.
+	if i < n:
+		if text == _last_bmp_text:
+			return text[i]
+		if text.to_utf16_buffer().size() == n * 2:
+			_last_bmp_text = text
+			return text[i]
 	for c in text:
 		if c.unicode_at(0) > 0xffff:
 			if i < 2:

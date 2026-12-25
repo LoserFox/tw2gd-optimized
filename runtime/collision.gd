@@ -197,19 +197,36 @@ static func byte(value: float) -> int:
 	var rest := clamped-base
 	return base+1 if rest>0.5 or (rest==0.5 and base%2==1) else base
 
+static var _rgb_str_cache: Dictionary = {}
+
 static func rgb(value: Variant) -> Vector3i:
 	if value is Vector3i:
 		return value
+	if value is String:
+		var cached: Variant = _rgb_str_cache.get(value)
+		if cached != null:
+			return cached
+		var out: Vector3i
+		if value.begins_with("#"):
+			var hex: String = value.substr(1)
+			if hex.length()==3:
+				hex=hex[0]+hex[0]+hex[1]+hex[1]+hex[2]+hex[2]
+			if hex.length()!=6 or not hex.is_valid_hex_number(false):
+				out = Vector3i.ZERO
+			else:
+				var n := hex.hex_to_int()
+				out = Vector3i((n>>16)&255,(n>>8)&255,n&255)
+		else:
+			var fn: float = value.to_float()
+			if not is_finite(fn):
+				fn = 0.0
+			var bits := int(fposmod(floorf(fn) if fn >= 0.0 else ceilf(fn), 4294967296.0))
+			out = Vector3i((bits>>16)&255,(bits>>8)&255,bits&255)
+		if _rgb_str_cache.size() < 256:
+			_rgb_str_cache[value] = out
+		return out
 	if value is Array and value.size()==3:
 		return Vector3i(int(value[0]),int(value[1]),int(value[2]))
-	if value is String and value.begins_with("#"):
-		var hex: String = value.substr(1)
-		if hex.length()==3:
-			hex=hex[0]+hex[0]+hex[1]+hex[1]+hex[2]+hex[2]
-		if hex.length()!=6 or not hex.is_valid_hex_number(false):
-			return Vector3i.ZERO
-		var n := hex.hex_to_int()
-		return Vector3i((n>>16)&255,(n>>8)&255,n&255)
 	var n: float = float(value) if value is int or value is float or value is bool else str(value).to_float()
 	if not is_finite(n):
 		n=0
@@ -233,18 +250,24 @@ static func make_inverse(m: PackedFloat32Array) -> PackedFloat32Array:
 static func matrix(actor) -> PackedFloat32Array:
 	var outfit: Array=actor.outfits[actor.costume]
 	var resolution: float=outfit[3]
-	var width: float=actor.texture.get_width()/resolution
-	var height: float=actor.texture.get_height()/resolution
+	var tex: Texture2D = actor.texture
+	var width: float=tex.get_width()/resolution
+	var height: float=tex.get_height()/resolution
 	var scale_x: float=actor.size_percent
 	var scale_y: float=actor.size_percent
-	var direction: float=actor.heading if actor.style=="all around" else 90.0
-	if actor.style=="left-right" and actor.heading<0:
+	var direction: float=actor.heading if actor._style_mode==0 else 90.0
+	if actor._style_mode==1 and actor.heading<0:
 		scale_x=-scale_x
 	var angle: float=(270.0-direction)*PI/180.0
-	var trig:=PackedFloat32Array([cos(angle),sin(angle)])
-	var adjusted:=PackedFloat32Array([(outfit[1]/resolution-width/2)*scale_x/100.0,-(outfit[2]/resolution-height/2)*scale_y/100.0])
-	var scaled:=PackedFloat32Array([width*scale_x/100.0,height*scale_y/100.0])
-	return PackedFloat32Array([scaled[0]*trig[0],scaled[0]*trig[1],-scaled[1]*trig[1],scaled[1]*trig[0],trig[0]*adjusted[0]-trig[1]*adjusted[1]+(actor.scratch_x if actor.clock.high_quality else actor.scratch_round(actor.scratch_x)),trig[1]*adjusted[0]+trig[0]*adjusted[1]+(actor.scratch_y if actor.clock.high_quality else actor.scratch_round(actor.scratch_y))])
+	var tc := cos(angle)
+	var ts := sin(angle)
+	var ax: float = (float(outfit[1])/resolution-width*0.5)*scale_x*0.01
+	var ay: float = -(float(outfit[2])/resolution-height*0.5)*scale_y*0.01
+	var sx := width*scale_x*0.01
+	var sy := height*scale_y*0.01
+	var ox: float = actor.scratch_x if actor.clock.high_quality else actor.scratch_round(actor.scratch_x)
+	var oy: float = actor.scratch_y if actor.clock.high_quality else actor.scratch_round(actor.scratch_y)
+	return PackedFloat32Array([sx*tc,sx*ts,-sy*ts,sy*tc,tc*ax-ts*ay+ox,ts*ax+tc*ay+oy])
 
 static func raw_bounds(actor) -> Array:
 	if not actor.texture or actor.size_percent==0:
@@ -1621,7 +1644,13 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	var clock = actor.clock
 	if clock.get("_layers_dirty") == true:
 		clock.flush_layers()
-	prepare_actor(actor)
+	var is_analytic: bool = clock.get("analytic_collision") == true
+	if is_analytic:
+		actor.refresh()
+		actor.collision_matrix_cache = matrix(actor) if actor.texture and actor.size_percent != 0 else PackedFloat32Array()
+		actor.collision_inverse_cache = PackedFloat32Array()
+	else:
+		prepare_actor(actor)
 	var has_mask := not is_same(mask_value, null)
 	var mask := rgb(mask_value) if has_mask else Vector3i.ZERO
 	var own := query_bounds(actor)
@@ -1635,6 +1664,7 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	var own_x1 := own.end.x
 	var own_y1 := own.end.y
 	var stage_ref = actor.stage
+	var stage_lazy := false
 	for other in clock.actors:
 		if other == actor or not other.visible:
 			continue
@@ -1659,6 +1689,10 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 				var oy: float = hh_st - other.scratch_y
 				if ox + other_r < own_x0 or ox - other_r > own_x1 or oy + other_r < own_y0 or oy - other_r > own_y1:
 					continue
+		if is_analytic and other == stage_ref and other.texture != null and other.scratch_x == 0.0 and other.scratch_y == 0.0 and other.size_percent == 100.0 and other.heading == 90.0:
+			stage_lazy = true
+			candidates.append(other)
+			continue
 		prepare_actor(other)
 		if snapped_bounds(other).intersects(own,true):
 			candidates.append(other)
@@ -1670,10 +1704,14 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	if has_pen_ink:
 		var stage_index := candidates.find(stage_ref)
 		candidates.insert(stage_index if stage_index >= 0 else candidates.size(), null)
-	if clock.get("analytic_collision") == true:
+	if is_analytic:
 		var analytic = _touching_colors_analytic(actor, targets, has_mask, own, candidates, pen, has_pen_ink)
 		if analytic != null:
 			return analytic
+		# Fallback needs full inverse matrices on actor and lazy stage.
+		actor.collision_inverse_cache = make_inverse(actor.collision_matrix_cache)
+		if stage_lazy and stage_ref != null:
+			prepare_actor(stage_ref)
 	# Share the composed pixels only within this query. A new query may see
 	# different ink, costumes, effects, layer order or actor transforms.
 	if use_windowed_gpu and own.size.x < pen.PATCH_SIZE - 1 and own.size.y < pen.PATCH_SIZE - 1:

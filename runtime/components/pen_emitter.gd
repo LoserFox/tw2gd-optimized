@@ -14,6 +14,16 @@ var _hex_palette := {}
 var _last_hex_color := ""
 var _num_palette := {}
 var _last_num_color: int = -1
+var _hsv_dirty := false
+var _hsv_rgb := Vector3i.ZERO
+
+func _sync_hsv() -> void:
+	if not _hsv_dirty:
+		return
+	_hsv_dirty = false
+	pen_params.transparency = 0.0
+	set_hsv_from_bytes([_hsv_rgb.x, _hsv_rgb.y, _hsv_rgb.z])
+	pen_shade = float(pen_params.brightness) / 2.0
 
 # Keep color arithmetic in scalar doubles until quantization. Godot Color's
 # float32 channels otherwise accumulate hue drift across legacy changes.
@@ -150,11 +160,22 @@ func set_diameter(value: float, relative := false) -> void:
 func set_param(param: String, value: float, relative := false) -> void:
 	if not pen_params.has(param):
 		return
+	if _hsv_dirty:
+		_sync_hsv()
 	_last_hex_color = ""
 	_last_num_color = -1
 	var amount: float = value + (float(pen_params[param]) if relative else 0.0)
 	pen_params[param] = fposmod(amount, 101.0) if param == "color" else clampf(amount, 0.0, 100.0)
 	update_pen_color()
+
+func set_color_const(ink: Color, hex: String, r8: int, g8: int, b8: int) -> void:
+	if hex == _last_hex_color:
+		return
+	pen_ink = ink
+	_last_hex_color = hex
+	_last_num_color = -1
+	_hsv_rgb = Vector3i(r8, g8, b8)
+	_hsv_dirty = true
 
 func set_color(value: Variant) -> void:
 	var rgb: Array
@@ -162,6 +183,7 @@ func set_color(value: Variant) -> void:
 	if value is String and value.begins_with("#"):
 		if value == _last_hex_color:
 			return
+		_hsv_dirty = false
 		_last_num_color = -1
 		if _hex_palette.has(value):
 			var cached: Array = _hex_palette[value]
@@ -177,6 +199,7 @@ func set_color(value: Variant) -> void:
 		rgb = [roundi(color.r * 255.0), roundi(color.g * 255.0), roundi(color.b * 255.0)]
 		pen_params.transparency = 0.0
 	else:
+		_hsv_dirty = false
 		_last_hex_color = ""
 		var bits := int(sMath.number(value)) & 0xffffffff
 		if bits == _last_num_color:
@@ -209,6 +232,8 @@ func set_color(value: Variant) -> void:
 			_hex_palette[value] = [pen_params.color, pen_params.saturation, pen_params.brightness, pen_shade, pen_ink]
 
 func set_legacy(value: float, hue: bool, relative: bool) -> void:
+	if _hsv_dirty:
+		_sync_hsv()
 	_last_hex_color = ""
 	_last_num_color = -1
 	if hue:
@@ -234,6 +259,8 @@ func stamp(actor) -> void:
 	actor.clock.mark_redraw(true)
 
 func copy_from(other) -> void:
+	if other._hsv_dirty:
+		other._sync_hsv()
 	pen_params = other.pen_params.duplicate(true)
 	pen_ink = other.pen_ink
 	pen_diameter = other.pen_diameter

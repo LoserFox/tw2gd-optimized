@@ -194,68 +194,84 @@ func move_layers(actor, count: float) -> void:
 
 const MONITOR_DEFS := "[]"
 var monitors := {}
+var monitor_defs := {}
+var shown_monitors := {}
+var _trace_monitors := false
 var monitor_overlay: CanvasLayer
 
 func initialize_monitors() -> void:
 	monitor_overlay = CanvasLayer.new()
 	monitor_overlay.layer = 10
 	add_child(monitor_overlay)
+	_trace_monitors = "--trace-monitors" in OS.get_cmdline_user_args()
 	var definitions = JSON.parse_string(MONITOR_DEFS)
 	if not definitions is Array:
 		return
 	for definition in definitions:
 		if definition.opcode in ["data_variable", "data_listcontents"]:
-			ensure_monitor(definition.id, definition)
-			set_monitor_visibility(definition.id, definition.get("visible",false))
+			var id: String = definition.id
+			monitor_defs[id] = definition
+			var vis: bool = definition.get("visible", false)
+			if vis or _trace_monitors:
+				ensure_monitor(id, definition)
+				set_monitor_visibility(id, vis)
 
 func ensure_monitor(id: String, definition := {}) -> void:
 	if monitors.has(id):
 		return
+	var def: Dictionary = definition if not definition.is_empty() else monitor_defs.get(id, {})
 	for actor in actors:
 		if actor.is_clone or is_same(actor.monitor_value(id), null):
 			continue
 		var panel := PanelContainer.new()
-		panel.position = Vector2(definition.get("x",5), definition.get("y",5+monitors.size()*28))
+		panel.position = Vector2(def.get("x", 5), def.get("y", 5 + monitors.size() * 28))
 		panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		var label := Label.new()
 		label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		panel.add_child(label)
 		monitor_overlay.add_child(panel)
 		panel.hide()
-		monitors[id] = {"actor":actor,"panel":panel,"label":label,"shown":false,"value":null}
+		monitors[id] = {"actor": actor, "panel": panel, "label": label, "shown": false, "value": null}
 		return
 
 func set_monitor_visibility(id: String, shown: bool) -> void:
+	if not shown and not monitors.has(id) and not _trace_monitors:
+		return
 	ensure_monitor(id)
 	if monitors.has(id):
-		monitors[id].shown = shown
-		monitors[id].panel.visible = shown
+		var m = monitors[id]
+		m.shown = shown
+		m.panel.visible = shown
+		if shown:
+			shown_monitors[id] = m
+		else:
+			shown_monitors.erase(id)
 
 func refresh_monitors() -> void:
-	for id in monitors:
-		var m = monitors[id]
-		if not m.shown:
-			continue
-		var val = m.actor.monitor_value(id)
-		if typeof(val) == typeof(m.value) and val == m.value:
-			continue
-		m.value = val.duplicate(true) if val is Array else val
-		if DisplayServer.get_name() != "headless":
-			var caption: String = m.actor.monitor_name(id)
-			if m.actor != actors[0]:
-				caption = m.actor.scratch_name + ": " + caption
-			if val is Array:
-				var rows := PackedStringArray()
-				for index in val.size():
-					rows.append(str(index + 1) + "  " + m.actor.text_of(val[index]))
-				m.label.text = caption + "\n" + "\n".join(rows)
-			else:
-				m.label.text = caption + "  " + m.actor.text_of(val)
-	if "--trace-monitors" in OS.get_cmdline_user_args():
+	if not shown_monitors.is_empty():
+		var is_headless := DisplayServer.get_name() == "headless"
+		for id in shown_monitors:
+			var m = shown_monitors[id]
+			var val = m.actor.monitor_value(id)
+			if typeof(val) == typeof(m.value) and val == m.value:
+				continue
+			m.value = val.duplicate(true) if val is Array else val
+			if not is_headless:
+				var caption: String = m.actor.monitor_name(id)
+				if m.actor != actors[0]:
+					caption = m.actor.scratch_name + ": " + caption
+				if val is Array:
+					var rows := PackedStringArray()
+					for index in val.size():
+						rows.append(str(index + 1) + "  " + m.actor.text_of(val[index]))
+					m.label.text = caption + "\n" + "\n".join(rows)
+				else:
+					m.label.text = caption + "  " + m.actor.text_of(val)
+	if _trace_monitors:
 		var state := {}
 		for id in monitors:
 			state[id] = [monitors[id].shown, monitors[id].actor.monitor_value(id)]
-		print("TW2GD_MONITORS ",JSON.stringify([frame,state]))
+		print("TW2GD_MONITORS ", JSON.stringify([frame, state]))
 
 func stop_all_audio() -> void:
 	for actor in actors:
