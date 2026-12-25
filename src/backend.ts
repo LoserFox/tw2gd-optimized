@@ -625,7 +625,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if (pe) {
             for (const id of pe.written) effects.written.add(id);
             for (const id of pe.listsWritten) effects.listsWritten.add(id);
-            for (const id of pe.listsResized) effects.listsResized.add(id);
+            for (const id of pe.listsResized) {
+              effects.listsResized.add(id);
+              effects.listsResizedByCall?.add(id);
+            }
             if (pe.unsafe) effects.unsafe = true;
             if (pe.unknown) effects.unknown = true;
           } else {
@@ -658,7 +661,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if (pe) {
             for (const id of pe.written) effects.written.add(id);
             for (const id of pe.listsWritten) effects.listsWritten.add(id);
-            for (const id of pe.listsResized) effects.listsResized.add(id);
+            for (const id of pe.listsResized) {
+              effects.listsResized.add(id);
+              effects.listsResizedByCall?.add(id);
+            }
             if (pe.unsafe) effects.unsafe = true;
             if (pe.unknown) effects.unknown = true;
           } else {
@@ -713,7 +719,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   // Loop-invariant expressions may move before the loop only when nothing in
   // the body can change their inputs. Calls, list writes and yields can run
   // other scripts, so those cases may only hoist non-global, non-argument math.
-  function loopEffects(blocks, effects = {written:new Set<string>(), listsWritten:new Set<string>(), listsResized:new Set<string>(), unsafe:false, unknown:false}) {
+  function loopEffects(blocks, effects = {written:new Set<string>(), listsWritten:new Set<string>(), listsResized:new Set<string>(), listsResizedByCall:new Set<string>(), unsafe:false, unknown:false}) {
     return scanEffects(blocks, effects);
   }
   function hoistLoopInvariants(blocks, yields) {
@@ -768,10 +774,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         const value = capture ? freeze(expr(arg)) : expr(arg);
         if (isNonNaNFloat(arg, true)) return value;
         if (readability.collapseCasts && isFloatResult(arg)) {
-          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) return `(0.0 if is_nan(${value}) else ${value})`;
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) return `(0.0 if ${value} != ${value} else ${value})`;
           if (exprEmit) {
             const ft = freeze(value, 'float');
-            return `(0.0 if is_nan(${ft}) else ${ft})`;
+            return `(0.0 if ${ft} != ${ft} else ${ft})`;
           }
         }
         if (!arg.type || (arg.type & ~InputType.NUMBER) !== 0) return `number(${value})`;
@@ -950,7 +956,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             const left = operand(a.left), right = operand(a.right);
             const fallback = `scratch_${operatorNames[op]}(${left}, ${right})`;
             if (comparison && a.left.opcode === 'var.get' && a.right.opcode === 'constant' && numeric(a.right)) {
-              return `((${left} ${operatorSymbols[op]} ${right}) if ${left} is float and not is_nan(${left}) else ${fallback})`;
+              return `((${left} ${operatorSymbols[op]} ${right}) if ${left} is float and ${left} == ${left} else ${fallback})`;
             }
             return fallback;
           }
@@ -1050,16 +1056,27 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         }
       }
       if (op === 'op.equals' && readability.collapseCasts && operators.mode !== 'probe' && !containsReporter(node)) {
-        // Exact inline fast path for caseless non-numeric string literals ("", " ", "@", "左", "疯狂模式", ...).
+        const readFastVar = (other: any, fallbackLit = '""'): string | null => {
+          if (isSimpleRead(other)) return expr(other);
+          if (other?.opcode === 'list.get' && isStaticFloat(other.inputs?.index, true) && exprEmit && reuseActive && !inShortCircuit) {
+            const info = pureInfoOf(other);
+            if (info && reuseCache.has(info.key)) return reuseCache.get(info.key)!.name;
+            if (info && info.weight * ((reuseCounts.get(info.key) || 0) - 1) >= 2) {
+              const e = expr(other);
+              if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(e)) return e;
+            }
+            return freeze(inlineListRead(other.inputs.list, other.inputs.index, fallbackLit));
+          }
+          return null;
+        };
+        // Exact inline fast path for caseless non-numeric string literals ("", " ", "@", "左", "披风", ...).
         const tryConstStr = (other, cNode) => {
           if (cNode?.opcode !== 'constant' || !isCaselessNonNumericString(cNode.inputs?.value)) return null;
           const cLit = literal(cNode.inputs.value);
           if (isStaticString(other)) return `(${expr(other)} == ${cLit})`;
-          if (isSimpleRead(other)) {
-            if (isFloatResult(other)) return 'false';
-            const ox = expr(other);
-            return `(${ox} is String and ${ox} == ${cLit})`;
-          }
+          if (isFloatResult(other) && isSimpleRead(other)) return 'false';
+          const ox = readFastVar(other, '""');
+          if (ox !== null) return `(${ox} is String and ${ox} == ${cLit})`;
           return null;
         };
         const fastStr = tryConstStr(a.left, a.right) ?? tryConstStr(a.right, a.left);
@@ -1068,13 +1085,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         const trySmallInt = (other, cNode) => {
           const k = smallIntConst(cNode);
           if (k === null) return null;
-          let ox: string | null = null;
-          if (isSimpleRead(other)) {
-            ox = expr(other);
-            if (isFloatResult(other)) return `(${ox} == ${k}.0)`;
-          } else if (other?.opcode === 'list.get' && isStaticFloat(other.inputs?.index, true) && exprEmit && reuseActive && !inShortCircuit) {
-            ox = freeze(inlineListRead(other.inputs.list, other.inputs.index, '""'));
-          }
+          if (isSimpleRead(other) && isFloatResult(other)) return `(${expr(other)} == ${k}.0)`;
+          const ox = readFastVar(other, '""');
           if (ox === null) return null;
           const strGuard = k === 0 ? `${ox} is String and ${ox}.length() <= 1 and ${ox} != "\\t"` : `${ox} is String and ${ox}.length() <= 1`;
           const fb = readability.arithmeticHelpers ? `scratch_equal(${ox}, ${k}.0)` : `compare(${ox}, ${k}.0) == 0`;
@@ -1082,18 +1094,42 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         };
         const fastInt = trySmallInt(a.left, a.right) ?? trySmallInt(a.right, a.left);
         if (fastInt) return fastInt;
+        // Fast path for Variant-vs-Variant equality when both operands are cheap/list reads (e.g. list_攻击[...] == arg_层).
+        const lxFast = readFastVar(a.left, '""');
+        const rxFast = lxFast !== null ? readFastVar(a.right, '""') : null;
+        if (lxFast !== null && rxFast !== null) {
+          const fb = readability.arithmeticHelpers ? `scratch_equal(${lxFast}, ${rxFast})` : `compare(${lxFast}, ${rxFast}) == 0`;
+          const lNum = isFloatResult(a.left);
+          const rNum = isFloatResult(a.right);
+          const guard = (lNum ? `${lxFast} == ${lxFast}` : `${lxFast} is float and ${lxFast} == ${lxFast}`)
+            + ' and ' + (rNum ? `${rxFast} == ${rxFast}` : `${rxFast} is float and ${rxFast} == ${rxFast}`);
+          return `((${lxFast} == ${rxFast}) if ${guard} else ${fb})`;
+        }
       }
       if ((op === 'op.greater' || op === 'op.less') && readability.collapseCasts && operators.mode !== 'probe' && !containsReporter(node)) {
         const isZeroConst = (n) => n?.opcode === 'constant' && (n.inputs?.value === 0 || (typeof n.inputs?.value === 'string' && finiteStringConst(n.inputs.value) === 0));
-        if (isSimpleRead(a.left) && !isFloatResult(a.left) && isZeroConst(a.right)) {
-          const ox = expr(a.left);
-          const fb = readability.arithmeticHelpers ? `scratch_${op === 'op.greater' ? 'greater' : 'less'}(${ox}, 0.0)` : `compare(${ox}, 0.0) ${cmp[op]} 0`;
-          return `((${ox} ${cmp[op]} 0.0) if ${ox} is float else ${fb})`;
+        const readFastNumCmp = (other: any): string | null => {
+          if (isSimpleRead(other) && !isFloatResult(other)) return expr(other);
+          if (other?.opcode === 'list.get' && isStaticFloat(other.inputs?.index, true) && exprEmit && reuseActive && !inShortCircuit) {
+            const info = pureInfoOf(other);
+            if (info && reuseCache.has(info.key)) return reuseCache.get(info.key)!.name;
+            return freeze(inlineListRead(other.inputs.list, other.inputs.index, '""'));
+          }
+          return null;
+        };
+        if (isZeroConst(a.right)) {
+          const ox = readFastNumCmp(a.left);
+          if (ox !== null) {
+            const fb = readability.arithmeticHelpers ? `scratch_${op === 'op.greater' ? 'greater' : 'less'}(${ox}, 0.0)` : `compare(${ox}, 0.0) ${cmp[op]} 0`;
+            return `((${ox} ${cmp[op]} 0.0) if ${ox} is float and ${ox} == ${ox} else ${fb})`;
+          }
         }
-        if (isZeroConst(a.left) && isSimpleRead(a.right) && !isFloatResult(a.right)) {
-          const ox = expr(a.right);
-          const fb = readability.arithmeticHelpers ? `scratch_${op === 'op.greater' ? 'greater' : 'less'}(0.0, ${ox})` : `compare(0.0, ${ox}) ${cmp[op]} 0`;
-          return `((0.0 ${cmp[op]} ${ox}) if ${ox} is float else ${fb})`;
+        if (isZeroConst(a.left)) {
+          const ox = readFastNumCmp(a.right);
+          if (ox !== null) {
+            const fb = readability.arithmeticHelpers ? `scratch_${op === 'op.greater' ? 'greater' : 'less'}(0.0, ${ox})` : `compare(0.0, ${ox}) ${cmp[op]} 0`;
+            return `((0.0 ${cmp[op]} ${ox}) if ${ox} is float and ${ox} == ${ox} else ${fb})`;
+          }
         }
       }
       if(readability.arithmeticHelpers)return `scratch_${({ 'op.less':'less','op.greater':'greater','op.equals':'equal'})[op]}(${expr(a.left)}, ${expr(a.right)})`;
@@ -1131,7 +1167,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if(target.opcode==='list.get' && isStaticFloat(target.inputs?.index, true)) {
             if (exprEmit && reuseActive && !inShortCircuit) {
               const lv = freeze(inlineListRead(target.inputs.list, target.inputs.index, '0.0'));
-              return `((0.0 if is_nan(${lv}) else ${lv}) if ${lv} is float else number(${lv}))`;
+              return `((0.0 if ${lv} != ${lv} else ${lv}) if ${lv} is float else number(${lv}))`;
             }
             return `list_get_num(${listArrExpr(target.inputs.list)}, ${expr(target.inputs.index)})`;
           }
@@ -1147,17 +1183,17 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const v = expr(a.target);
           if (tempNonNaN.has(v)) return v;
           if (isSimpleRead(a.target) || /^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) {
-            return `(0.0 if is_nan(${v}) else ${v})`;
+            return `(0.0 if ${v} != ${v} else ${v})`;
           }
           if (exprEmit && reuseActive && !inShortCircuit) {
             const ft = freeze(v, 'float');
-            return `(0.0 if is_nan(${ft}) else ${ft})`;
+            return `(0.0 if ${ft} != ${ft} else ${ft})`;
           }
           return `number(${v})`;
         }
         if (readability.collapseCasts && operators.mode !== 'probe' && isSimpleRead(a.target)) {
           const v = expr(a.target);
-          return `((0.0 if is_nan(${v}) else ${v}) if ${v} is float else number(${v}))`;
+          return `((0.0 if ${v} != ${v} else ${v}) if ${v} is float else number(${v}))`;
         }
         return `number(${expr(a.target)})`;
       case 'cast.toString':
@@ -1446,11 +1482,11 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             emit(`var ${tName}: float = ${val}`);
           } else if (readability.collapseCasts && isFloatResult(arg)) {
             if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(val)) {
-              emit(`var ${tName}: float = (0.0 if is_nan(${val}) else ${val})`);
+              emit(`var ${tName}: float = (0.0 if ${val} != ${val} else ${val})`);
             } else {
               const rName = name('inl_r_', 'f');
               emit(`var ${rName}: float = ${val}`);
-              emit(`var ${tName}: float = (0.0 if is_nan(${rName}) else ${rName})`);
+              emit(`var ${tName}: float = (0.0 if ${rName} != ${rName} else ${rName})`);
             }
           } else {
             emit(`var ${tName}: float = number(${val})`);
@@ -2282,7 +2318,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           hoistedLists = new Map();
           if (!willYield && !loopEff.unsafe) {
             for (const [lid, entry] of savedHoistedLists) {
-              hoistedLists.set(lid, { arrVar: entry.arrVar, lenVar: loopEff.listsResized.has(lid) ? null : entry.lenVar });
+              hoistedLists.set(lid, { arrVar: entry.arrVar, lenVar: loopEff.listsResizedByCall.has(lid) ? null : entry.lenVar });
             }
             const usedLists = new Map<string, any>();
             const seenListProcs = new Set<string>();
@@ -2317,7 +2353,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
                 arrVar = name('_la_', 'list');
                 emit(`var ${arrVar}: Array = ${ref(lv)}`);
               }
-              if (!lenVar && !loopEff.listsResized.has(lid)) {
+              if (!lenVar && !loopEff.listsResizedByCall.has(lid)) {
                 lenVar = name('_ln_', 'len');
                 emit(`var ${lenVar}: float = float(${arrVar}.size()) + 1.0`);
               }
@@ -2635,18 +2671,34 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           }
           break;
         }
-        case 'list.add':
-          emit(`${ref(a.list)}.append(${expr(a.item)})`);
+        case 'list.add': {
+          const arr = listArrExpr(a.list);
+          emit(`${arr}.append(${expr(a.item)})`);
+          const h = hoistedLists.get(String(a.list.id));
+          if (h?.lenVar) emit(`${h.lenVar} = float(${arr}.size()) + 1.0`);
           break;
-        case 'list.deleteAll':
-          emit(`${ref(a.list)}.clear()`);
+        }
+        case 'list.deleteAll': {
+          const arr = listArrExpr(a.list);
+          emit(`${arr}.clear()`);
+          const h = hoistedLists.get(String(a.list.id));
+          if (h?.lenVar) emit(`${h.lenVar} = 1.0`);
           break;
-        case 'list.delete':
-          emit(`list_delete(${ref(a.list)}, ${expr(a.index)})`);
+        }
+        case 'list.delete': {
+          const arr = listArrExpr(a.list);
+          emit(`list_delete(${arr}, ${expr(a.index)})`);
+          const h = hoistedLists.get(String(a.list.id));
+          if (h?.lenVar) emit(`${h.lenVar} = float(${arr}.size()) + 1.0`);
           break;
-        case 'list.instert':
-          emit(`list_insert(${ref(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
+        }
+        case 'list.instert': {
+          const arr = listArrExpr(a.list);
+          emit(`list_insert(${arr}, ${expr(a.index)}, ${expr(a.item)})`);
+          const h = hoistedLists.get(String(a.list.id));
+          if (h?.lenVar) emit(`${h.lenVar} = float(${arr}.size()) + 1.0`);
           break;
+        }
         case 'list.replace':
           if (readability.collapseCasts && isStaticFloat(a.index, true) && !containsReporter(b)) {
             const arr = listArrExpr(a.list);
@@ -3103,7 +3155,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         clickHats.push([s.id,fn]);
       } else if (scheduled && s.event === 'event_whenbroadcastreceived') {
         fn = name('on_broadcast_', s.broadcast || 'message');
-        broadcastHats.push([s.broadcast || '',s.id,fn]);
+        if (s.body.length > 0) broadcastHats.push([s.broadcast || '',s.id,fn]);
       } else if (scheduled && s.event === 'control_start_as_clone') {
         fn = name('on_', 'clone');
         cloneHats.push([s.id,fn]);

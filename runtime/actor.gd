@@ -227,7 +227,11 @@ var scratch_x: float = 0.0
 var scratch_y: float = 0.0
 var heading: float = 90.0
 var size_percent: float = 100.0
-var style: String = "all around"
+var _style_mode: int = 0
+var style: String = "all around":
+	set(value):
+		style = value
+		_style_mode = 0 if value == "all around" else (1 if value == "left-right" else 2)
 var _costume_indices := {}
 var _stamp_meta_list: Array = []
 var _last_stamp_idx := -1
@@ -335,7 +339,7 @@ func refresh() -> void:
 		speech_comp.sync_position(position)
 	var rot_changed := not _ref_valid or heading != _ref_heading or style != _ref_style
 	if rot_changed:
-		rotation_degrees = heading - 90.0 if style == "all around" else 0.0
+		rotation_degrees = heading - 90.0 if _style_mode == 0 else 0.0
 	if sprite == null:
 		_ref_heading = heading
 		_ref_style = style
@@ -343,10 +347,12 @@ func refresh() -> void:
 		_ref_costume = costume
 		_ref_valid = true
 		return
+	var flip_changed := false
 	if rot_changed:
-		var want_flip: bool = style == "left-right" and heading < 0.0
+		var want_flip: bool = _style_mode == 1 and heading < 0.0
 		if sprite.flip_h != want_flip:
 			sprite.flip_h = want_flip
+			flip_changed = true
 		_ref_heading = heading
 		_ref_style = style
 	if outfits.is_empty():
@@ -355,7 +361,7 @@ func refresh() -> void:
 		_ref_valid = true
 		return
 	var outfit: Array = outfits[costume]
-	var cos_changed := not _ref_valid or costume != _ref_costume or rot_changed or sprite._material_dirty or sprite.texture == null
+	var cos_changed := not _ref_valid or costume != _ref_costume or flip_changed or sprite._material_dirty or sprite.texture == null
 	if cos_changed:
 		sprite.apply_costume(self, outfit, costume)
 		if visible and sprite._material_dirty:
@@ -480,6 +486,41 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 	if visible and clock:
 		clock.mark_redraw()
 	if do_stamp:
+		var pen = clock.pen
+		if pen != null and not pen.headless and pen.cpu_ink == null and not pen.trace_enabled and sprite != null and not outfits.is_empty():
+			var meta: Array = _last_stamp_meta if costume == _last_stamp_idx else _get_stamp_meta(costume)
+			if not meta.is_empty():
+				var ghost_alpha: float = sprite._ghost_alpha
+				pen.has_ink = true
+				pen.gpu_dirty = true
+				pen.pen_rev += 1
+				if not pen.patch_cache_key.is_empty():
+					pen.patch_cache_key.clear()
+				if ghost_alpha > 0.0:
+					var pos := Vector2(clock.stage_width * 0.5 + scratch_x, clock.stage_height * 0.5 - scratch_y)
+					var sc: float = size_percent * 0.01 * float(meta[3])
+					var xf: Transform2D
+					if _style_mode == 0 and heading != 90.0:
+						xf = Transform2D(deg_to_rad(heading - 90.0), Vector2(sc, sc), 0.0, pos)
+					else:
+						xf = Transform2D(Vector2(sc, 0.0), Vector2(0.0, sc), pos)
+					var flip_h_val: bool = _style_mode == 1 and heading < 0.0
+					var off: Vector2 = meta[2]
+					if flip_h_val:
+						off = Vector2(-off.x, off.y)
+					var shader_params: Array
+					if sprite._has_non_ghost:
+						if not sprite._has_warp:
+							shader_params = sprite.nonwarp_stamp_params()
+						else:
+							var eff: Dictionary = sprite.effects
+							shader_params = [sprite._hue_eff, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, sprite._bri_eff, eff.ghost, meta[1] * float(meta[3])]
+					else:
+						shader_params = _EMPTY_PARAMS
+					var aabb_r: float = float(meta[4]) * absf(sc) + 2.0
+					pen.pending.append([1, meta[0], xf, off, sprite.centered, flip_h_val, sprite.flip_v, ghost_alpha, shader_params, aabb_r])
+				clock.redraw_requested = true
+			return
 		pen_stamp()
 
 func fenced_position(x: float, y: float) -> Array:
@@ -603,7 +644,16 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 				sprite._material_dirty = true
 				return
 		elif effect == "whirl" or effect == "fisheye":
-			if sprite.effects[effect] == value:
+			var eff_d: Dictionary = sprite.effects
+			if eff_d[effect] == value:
+				return
+			if not visible:
+				eff_d[effect] = value
+				sprite._effects_zero = false
+				var hw: bool = eff_d.fisheye != 0.0 or eff_d.whirl != 0.0 or eff_d.pixelate != 0.0 or eff_d.mosaic != 0.0
+				sprite._has_warp = hw
+				sprite._has_non_ghost = hw or sprite._hue_eff != 0.0 or sprite._bri_eff != 0.0
+				sprite._material_dirty = true
 				return
 	_ensure_sprite().set_effect(self, effect, value, relative)
 
@@ -732,11 +782,11 @@ func pen_stamp() -> void:
 		var pos := Vector2(clock.stage_width * 0.5 + scratch_x, clock.stage_height * 0.5 - scratch_y)
 		var sc: float = size_percent * 0.01 * float(meta[3])
 		var xf: Transform2D
-		if style == "all around" and heading != 90.0:
+		if _style_mode == 0 and heading != 90.0:
 			xf = Transform2D(deg_to_rad(heading - 90.0), Vector2(sc, sc), 0.0, pos)
 		else:
 			xf = Transform2D(Vector2(sc, 0.0), Vector2(0.0, sc), pos)
-		var flip_h_val: bool = style == "left-right" and heading < 0.0
+		var flip_h_val: bool = _style_mode == 1 and heading < 0.0
 		var off: Vector2 = meta[2]
 		if flip_h_val:
 			off = Vector2(-off.x, off.y)
@@ -818,7 +868,37 @@ func pen_draw_segment(x0: float, y0: float, x1: float, y1: float) -> void:
 	_ensure_pen().draw_segment(self, Vector2(x0, y0), Vector2(x1, y1))
 
 func pen_draw_segment_from_current(x1: float, y1: float) -> void:
-	pen_draw_segment(scratch_x, scratch_y, x1, y1)
+	if _setup_complete and self == stage: return
+	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
+		pen_draw_segment(scratch_x, scratch_y, x1, y1)
+		return
+	var x0 := scratch_x
+	var y0 := scratch_y
+	scratch_x = x1
+	scratch_y = y1
+	var pc := pen_comp
+	if pc != null:
+		pc.pen_is_down = false
+		var pen = clock.pen
+		if pen != null and not pen.headless and pen.cpu_ink == null and not pen.trace_enabled and pc.pen_ink.a >= 1.0:
+			var diam: float = pc.pen_diameter
+			var ink: Color = pc.pen_ink
+			var off := 0.5 if diam == 1.0 or diam == 3.0 else 0.0
+			var ox: float = pen.stage_width * 0.5 + off
+			var oy: float = pen.stage_height * 0.5 - off
+			var p0 := Vector2(x0 + ox, oy - y0)
+			var p1 := Vector2(x1 + ox, oy - y1)
+			pen.has_ink = true
+			pen.gpu_dirty = true
+			pen.pen_rev += 1
+			if not pen.patch_cache_key.is_empty():
+				pen.patch_cache_key.clear()
+			if x0 != x1 and y0 != y1:
+				pen.pending.append([0, p0, p0, diam, ink])
+			pen.pending.append([0, p0, p1, diam, ink])
+			clock.redraw_requested = true
+			return
+	_ensure_pen().draw_segment(self, Vector2(x0, y0), Vector2(x1, y1))
 
 func pen_draw_segments(segments: PackedVector2Array) -> void:
 	var n := segments.size()

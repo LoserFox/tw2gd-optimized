@@ -112,7 +112,7 @@ func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sy
 					job.by_site = by_site
 					previous.restarted = true
 					if previous != current_thread:
-						cancel_thread(previous)
+						cancel_thread(previous, true)
 					threads[idx] = job
 					return job
 	var job := _acquire_thread(actor, site, callback, is_sync, is_stepper)
@@ -399,11 +399,12 @@ func exhaust_fuel(job: ScriptThread) -> void:
 	job.stopped = true
 	_dead_hint = 0
 
-func cancel_thread(job: ScriptThread) -> void:
+func cancel_thread(job: ScriptThread, in_place := false) -> void:
 	var previous := job.state
 	job.stopped = true
 	job.state = 5
-	_dead_hint = 0
+	if not in_place:
+		_dead_hint = 0
 	# Unwind suspended GDScript continuations; generated code checks the
 	# cancellation immediately after every scheduler await.
 	if previous == 6:
@@ -522,14 +523,15 @@ func _sync_layers(changed_actor = null, membership_changed := true) -> void:
 		_bcast_dirty = true
 	elif not _bcast_dirty:
 		var keys: Array = changed_actor.get_broadcast_keys()
-		if membership_changed:
-			for k in keys:
-				_bcast_dirty_keys[k] = true
-		else:
-			for k in keys:
-				if _bcast_multi.has(k) and not _bcast_dirty_keys.has(k):
+		if not keys.is_empty():
+			if membership_changed:
+				for k in keys:
 					_bcast_dirty_keys[k] = true
-	if changed_actor == null or changed_actor.has_poll_hats():
+			elif not _bcast_multi.is_empty():
+				for k in keys:
+					if _bcast_multi.has(k) and not _bcast_dirty_keys.has(k):
+						_bcast_dirty_keys[k] = true
+	if changed_actor == null or (membership_changed and changed_actor.has_poll_hats()) or (not membership_changed and _poll_actors.size() > 1 and changed_actor.has_poll_hats()):
 		_poll_dirty = true
 
 func flush_layers() -> void:
