@@ -526,17 +526,17 @@ func _sync_layers(changed_actor = null, membership_changed := true) -> void:
 		_bcast_dirty = true
 		_poll_dirty = true
 		return
-	if not _bcast_dirty:
+	if not _bcast_dirty and (membership_changed or not _bcast_multi.is_empty()):
 		var keys: Array = changed_actor.get_broadcast_keys()
 		if not keys.is_empty():
 			if membership_changed:
 				for k in keys:
 					_bcast_dirty_keys[k] = true
-			elif not _bcast_multi.is_empty():
+			else:
 				for k in keys:
 					if _bcast_multi.has(k) and not _bcast_dirty_keys.has(k):
 						_bcast_dirty_keys[k] = true
-	if not _poll_dirty and ((membership_changed and changed_actor.has_poll_hats()) or (not membership_changed and _poll_actors.size() > 1 and changed_actor.has_poll_hats())):
+	if not _poll_dirty and (membership_changed or _poll_actors.size() > 1) and changed_actor.has_poll_hats():
 		_poll_dirty = true
 
 func flush_layers() -> void:

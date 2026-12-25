@@ -33,6 +33,12 @@ var _last_xf_ang: float = NAN
 var _last_xf_sc: float = NAN
 var _last_xf_x: Vector2 = Vector2.RIGHT
 var _last_xf_y: Vector2 = Vector2.DOWN
+var _last_xf_ang2: float = NAN
+var _last_xf_sc2: float = NAN
+var _last_xf_x2: Vector2 = Vector2.RIGHT
+var _last_xf_y2: Vector2 = Vector2.DOWN
+var _half_w: float = 240.0
+var _half_h: float = 180.0
 
 func _ready() -> void:
 	_bind_components()
@@ -112,7 +118,7 @@ var flip_v: bool:
 	get: return sprite.flip_v if sprite else false
 	set(v): _ensure_sprite().flip_v = v
 var effects: Dictionary:
-	get: return sprite.effects if sprite else _zero_effects
+	get: return sprite.sync_effects_dict() if sprite else _zero_effects
 var outfit_is_svg: bool:
 	get: return sprite.outfit_is_svg if sprite else false
 	set(v): _ensure_sprite().outfit_is_svg = v
@@ -319,6 +325,8 @@ func setup(x: float, y: float, direction: float, percent: float, mode: String, s
 	_ensure_sprite()
 	clock = get_parent()
 	stage = clock.get_child(0)
+	_half_w = clock.stage_width * 0.5
+	_half_h = clock.stage_height * 0.5
 	scratch_x = x
 	scratch_y = y
 	heading = direction
@@ -333,10 +341,20 @@ func setup(x: float, y: float, direction: float, percent: float, mode: String, s
 func refresh() -> void:
 	if clock == null:
 		return
-	if _ref_valid and scratch_x == _ref_x and scratch_y == _ref_y and heading == _ref_heading and size_percent == _ref_size and costume == _ref_costume and style == _ref_style and (sprite == null or (not sprite._material_dirty and sprite.texture != null)) and speech_comp == null:
-		return
+	if _ref_valid and costume == _ref_costume and style == _ref_style and size_percent == _ref_size and (sprite == null or (not sprite._material_dirty and sprite.texture != null)) and speech_comp == null:
+		if scratch_x == _ref_x and scratch_y == _ref_y and heading == _ref_heading:
+			return
+		if _style_mode == 0:
+			if scratch_x != _ref_x or scratch_y != _ref_y:
+				position = Vector2(_half_w + scratch_x, _half_h - scratch_y)
+				_ref_x = scratch_x
+				_ref_y = scratch_y
+			if heading != _ref_heading:
+				rotation_degrees = heading - 90.0
+				_ref_heading = heading
+			return
 	if not _ref_valid or scratch_x != _ref_x or scratch_y != _ref_y:
-		position = Vector2(clock.stage_width * 0.5 + scratch_x, clock.stage_height * 0.5 - scratch_y)
+		position = Vector2(_half_w + scratch_x, _half_h - scratch_y)
 		_ref_x = scratch_x
 		_ref_y = scratch_y
 	if speech_comp:
@@ -505,11 +523,19 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 				if not pen.patch_cache_key.is_empty():
 					pen.patch_cache_key.clear()
 				if ghost_alpha > 0.0:
-					var pos := Vector2(clock.stage_width * 0.5 + scratch_x, clock.stage_height * 0.5 - scratch_y)
+					var pos := Vector2(_half_w + scratch_x, _half_h - scratch_y)
 					var sc: float = size_percent * 0.01 * float(meta[3])
 					var xf: Transform2D
 					if _style_mode == 0 and heading != 90.0:
-						if heading != _last_xf_ang or sc != _last_xf_sc:
+						if heading == _last_xf_ang and sc == _last_xf_sc:
+							xf = Transform2D(_last_xf_x, _last_xf_y, pos)
+						elif heading == _last_xf_ang2 and sc == _last_xf_sc2:
+							var ta := _last_xf_ang; var ts := _last_xf_sc; var tx := _last_xf_x; var ty := _last_xf_y
+							_last_xf_ang = _last_xf_ang2; _last_xf_sc = _last_xf_sc2; _last_xf_x = _last_xf_x2; _last_xf_y = _last_xf_y2
+							_last_xf_ang2 = ta; _last_xf_sc2 = ts; _last_xf_x2 = tx; _last_xf_y2 = ty
+							xf = Transform2D(_last_xf_x, _last_xf_y, pos)
+						else:
+							_last_xf_ang2 = _last_xf_ang; _last_xf_sc2 = _last_xf_sc; _last_xf_x2 = _last_xf_x; _last_xf_y2 = _last_xf_y
 							var rad := deg_to_rad(heading - 90.0)
 							var c := cos(rad) * sc
 							var s := sin(rad) * sc
@@ -517,7 +543,7 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 							_last_xf_y = Vector2(-s, c)
 							_last_xf_ang = heading
 							_last_xf_sc = sc
-						xf = Transform2D(_last_xf_x, _last_xf_y, pos)
+							xf = Transform2D(_last_xf_x, _last_xf_y, pos)
 					else:
 						xf = Transform2D(Vector2(sc, 0.0), Vector2(0.0, sc), pos)
 					var flip_h_val: bool = _style_mode == 1 and heading < 0.0
@@ -527,10 +553,13 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 					var shader_params: Array
 					if sprite._has_non_ghost:
 						if not sprite._has_warp:
-							shader_params = sprite.nonwarp_stamp_params()
+							if sprite._bri_eff == 100.0 and sprite._hue_eff == 0.0 and ghost_alpha == 1.0:
+								shader_params = sprite._BRI100_PARAMS
+							else:
+								shader_params = sprite.nonwarp_stamp_params()
 						else:
-							var eff: Dictionary = sprite.effects
-							shader_params = [sprite._hue_eff, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, sprite._bri_eff, eff.ghost, meta[1] * float(meta[3])]
+							var eff: Dictionary = sprite.sync_effects_dict()
+							shader_params = [sprite._hue_eff, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, sprite._bri_eff, sprite._ghost_eff, meta[1] * float(meta[3])]
 					else:
 						shader_params = _EMPTY_PARAMS
 					var aabb_r: float = float(meta[4]) * absf(sc) + 2.0
@@ -629,8 +658,8 @@ func set_brightness(value: float) -> void:
 		if sprite._bri_eff == clamped:
 			return
 		if not visible:
-			sprite.effects["brightness"] = clamped
 			sprite._bri_eff = clamped
+			sprite._effects_dict_dirty = true
 			sprite._nonwarp_params_dirty = true
 			sprite._effects_zero = false
 			sprite._has_non_ghost = sprite._has_warp or sprite._hue_eff != 0.0 or clamped != 0.0
@@ -643,8 +672,8 @@ func set_color_effect(value: float) -> void:
 		if sprite._hue_eff == value:
 			return
 		if not visible:
-			sprite.effects["color"] = value
 			sprite._hue_eff = value
+			sprite._effects_dict_dirty = true
 			sprite._nonwarp_params_dirty = true
 			sprite._effects_zero = false
 			sprite._has_non_ghost = sprite._has_warp or value != 0.0 or sprite._bri_eff != 0.0
@@ -655,11 +684,12 @@ func set_color_effect(value: float) -> void:
 func set_ghost(value: float) -> void:
 	if sprite != null:
 		var clamped := clampf(value, 0.0, 100.0)
-		if sprite.effects["ghost"] == clamped:
+		if sprite._ghost_eff == clamped:
 			return
 		if not visible:
-			sprite.effects["ghost"] = clamped
+			sprite._ghost_eff = clamped
 			sprite._ghost_alpha = 1.0 - clamped / 100.0
+			sprite._effects_dict_dirty = true
 			sprite._nonwarp_params_dirty = true
 			sprite._effects_zero = false
 			sprite._material_dirty = true
@@ -673,8 +703,8 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 			if sprite._bri_eff == clamped:
 				return
 			if not visible:
-				sprite.effects["brightness"] = clamped
 				sprite._bri_eff = clamped
+				sprite._effects_dict_dirty = true
 				sprite._nonwarp_params_dirty = true
 				sprite._effects_zero = false
 				sprite._has_non_ghost = sprite._has_warp or sprite._hue_eff != 0.0 or clamped != 0.0
@@ -684,8 +714,8 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 			if sprite._hue_eff == value:
 				return
 			if not visible:
-				sprite.effects["color"] = value
 				sprite._hue_eff = value
+				sprite._effects_dict_dirty = true
 				sprite._nonwarp_params_dirty = true
 				sprite._effects_zero = false
 				sprite._has_non_ghost = sprite._has_warp or value != 0.0 or sprite._bri_eff != 0.0
@@ -693,17 +723,18 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 				return
 		elif effect == "ghost":
 			var clamped := clampf(value, 0.0, 100.0)
-			if sprite.effects["ghost"] == clamped:
+			if sprite._ghost_eff == clamped:
 				return
 			if not visible:
-				sprite.effects["ghost"] = clamped
+				sprite._ghost_eff = clamped
 				sprite._ghost_alpha = 1.0 - clamped / 100.0
+				sprite._effects_dict_dirty = true
 				sprite._nonwarp_params_dirty = true
 				sprite._effects_zero = false
 				sprite._material_dirty = true
 				return
 		elif effect == "whirl" or effect == "fisheye":
-			var eff_d: Dictionary = sprite.effects
+			var eff_d: Dictionary = sprite.sync_effects_dict()
 			if eff_d[effect] == value:
 				return
 			if not visible:
@@ -720,15 +751,11 @@ func clear_effects() -> void:
 	if sprite == null or sprite._effects_zero:
 		return
 	if not visible and not sprite._has_warp:
-		if sprite._bri_eff != 0.0:
-			sprite.effects["brightness"] = 0.0
-			sprite._bri_eff = 0.0
-		if sprite._hue_eff != 0.0:
-			sprite.effects["color"] = 0.0
-			sprite._hue_eff = 0.0
-		if sprite._ghost_alpha != 1.0:
-			sprite.effects["ghost"] = 0.0
-			sprite._ghost_alpha = 1.0
+		sprite._bri_eff = 0.0
+		sprite._hue_eff = 0.0
+		sprite._ghost_eff = 0.0
+		sprite._ghost_alpha = 1.0
+		sprite._effects_dict_dirty = true
 		sprite._effects_zero = true
 		sprite._has_non_ghost = false
 		sprite._nonwarp_params_dirty = true
@@ -851,7 +878,7 @@ func pen_stamp() -> void:
 				pen.patch_cache_key.clear()
 			clock.redraw_requested = true
 			return
-		var pos := Vector2(clock.stage_width * 0.5 + scratch_x, clock.stage_height * 0.5 - scratch_y)
+		var pos := Vector2(_half_w + scratch_x, _half_h - scratch_y)
 		var sc: float = size_percent * 0.01 * float(meta[3])
 		var xf: Transform2D
 		if _style_mode == 0 and heading != 90.0:
@@ -865,10 +892,13 @@ func pen_stamp() -> void:
 		var shader_params: Array
 		if sprite._has_non_ghost:
 			if not sprite._has_warp:
-				shader_params = sprite.nonwarp_stamp_params()
+				if sprite._bri_eff == 100.0 and sprite._hue_eff == 0.0 and ghost_alpha == 1.0:
+					shader_params = sprite._BRI100_PARAMS
+				else:
+					shader_params = sprite.nonwarp_stamp_params()
 			else:
-				var eff: Dictionary = sprite.effects
-				shader_params = [sprite._hue_eff, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, sprite._bri_eff, eff.ghost, meta[1] * float(meta[3])]
+				var eff: Dictionary = sprite.sync_effects_dict()
+				shader_params = [sprite._hue_eff, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, sprite._bri_eff, sprite._ghost_eff, meta[1] * float(meta[3])]
 		else:
 			shader_params = _EMPTY_PARAMS
 		var aabb_r: float = float(meta[4]) * absf(sc) + 2.0

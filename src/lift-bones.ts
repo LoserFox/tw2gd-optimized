@@ -48,10 +48,12 @@ export interface PenDownTreeMatch {
 export interface TargetLiftPlan {
   enabled: boolean;
   externallyObserved: boolean;
+  deadVisualAtScriptExit: boolean;
   positioners: Map<string, PositionerInfo>;
   movers: Map<string, MoverInfo>;
   deadInitialTurns: Map<string, number>;
   procOverwriteVisual: Set<string>;
+  procCleanEntry: Set<string>;
   deadVisualExitProcs: Set<string>;
   usedPosVariants: Set<string>;
   usedPosDirVariants: Set<string>;
@@ -336,6 +338,74 @@ export interface ContinuationFrame {
 // Determine whether visual sprite state (heading, costume, size) is guaranteed
 // dead after blocks[startIndex] before any possible read, optionally following
 // enclosing control-flow continuations.
+function scanVisualOutcome(
+  seq: any[],
+  from: number,
+  plan: TargetLiftPlan,
+  ownerVariant: string | null,
+  procOverwriteVisual: Set<string>,
+  procCleanVisual: Set<string>,
+  depth = 0,
+): 'dead' | 'live' | 'fallthrough' {
+  if (depth > 16) return 'live';
+  for (let i = from; i < seq.length; i++) {
+    const b = seq[i];
+    const op = b.opcode;
+    if (op === 'pen.down' || op === 'pen.up' || op === 'pen.clear' || op === 'looks.hide') continue;
+    if (op === 'pen.setColor' || op === 'pen.setSize' || op === 'pen.changeSize' ||
+        op === 'pen.setParam' || op === 'pen.changeParam' ||
+        op === 'looks.setEffect' || op === 'looks.changeEffect' || op === 'looks.clearEffects' ||
+        op === 'event.broadcast' ||
+        op === 'sound.start' || op === 'sound.stopAll' || op === 'sound.setVolume' ||
+        op === 'sound.changeVolume' || op === 'sound.setEffect' || op === 'sound.clearEffects') {
+      if (exprReadsVisualState(b.inputs)) return 'live';
+      continue;
+    }
+    if (op === 'var.set' || op === 'list.replace' || op === 'list.add' || op === 'list.delete' || op === 'list.insert' || op === 'list.deleteAll') {
+      if (exprReadsVisualState(b.inputs)) return 'live';
+      continue;
+    }
+    if (op === 'control.stopScript') {
+      if (ownerVariant) return plan.deadVisualExitProcs.has(ownerVariant) ? 'dead' : 'live';
+      return plan.deadVisualAtScriptExit ? 'dead' : 'live';
+    }
+    if (op === 'procedures.call') {
+      if (b.inputs.arguments.some(exprReadsVisualState)) return 'live';
+      const v = b.inputs.variant;
+      if (procOverwriteVisual.has(v)) return 'dead';
+      if (procCleanVisual.has(v)) continue;
+      return 'live';
+    }
+    if (op === 'control.if') {
+      if (exprReadsVisualState(b.inputs.condition)) return 'live';
+      const tRes = scanVisualOutcome(b.inputs.whenTrue.blocks, 0, plan, ownerVariant, procOverwriteVisual, procCleanVisual, depth + 1);
+      if (tRes === 'live') return 'live';
+      const fRes = b.inputs.whenFalse.blocks.length
+        ? scanVisualOutcome(b.inputs.whenFalse.blocks, 0, plan, ownerVariant, procOverwriteVisual, procCleanVisual, depth + 1)
+        : 'fallthrough';
+      if (fRes === 'live') return 'live';
+      if (tRes === 'dead' && fRes === 'dead') return 'dead';
+      continue;
+    }
+    if (op === 'control.repeat' || op === 'control.while') {
+      if (op === 'control.repeat' && exprReadsVisualState(b.inputs.times)) return 'live';
+      if (op === 'control.while' && exprReadsVisualState(b.inputs.condition)) return 'live';
+      // Loop might execute 0 times, so it cannot establish 'dead' on its own,
+      // but we must ensure the loop body doesn't read visual state first.
+      const bodyRes = scanVisualOutcome(b.inputs.do.blocks, 0, plan, ownerVariant, procOverwriteVisual, procCleanVisual, depth + 1);
+      if (bodyRes === 'live') return 'live';
+      continue;
+    }
+    if (op === 'control.forever') {
+      const bodyRes = scanVisualOutcome(b.inputs.do.blocks, 0, plan, ownerVariant, procOverwriteVisual, procCleanVisual, depth + 1);
+      if (bodyRes === 'live') return 'live';
+      return 'dead';
+    }
+    return 'live';
+  }
+  return 'fallthrough';
+}
+
 function visualStateDeadAfter(
   blocks: any[],
   startIndex: number,
@@ -345,88 +415,64 @@ function visualStateDeadAfter(
   procCleanVisual: Set<string>,
   continuations: ContinuationFrame[] = [],
 ): boolean {
-  function scan(seq: any[], from: number, depth = 0): 'dead' | 'live' | 'fallthrough' {
-    if (depth > 16) return 'live';
-    for (let i = from; i < seq.length; i++) {
-      const b = seq[i];
-      const op = b.opcode;
-      if (op === 'pen.down' || op === 'pen.up' || op === 'pen.clear') continue;
-      if (op === 'pen.setColor' || op === 'pen.setSize' || op === 'pen.changeSize' ||
-          op === 'pen.setParam' || op === 'pen.changeParam' ||
-          op === 'looks.setEffect' || op === 'looks.changeEffect' || op === 'looks.clearEffects') {
-        if (exprReadsVisualState(b.inputs)) return 'live';
-        continue;
-      }
-      if (op === 'var.set' || op === 'list.replace' || op === 'list.add' || op === 'list.delete' || op === 'list.insert') {
-        if (exprReadsVisualState(b.inputs)) return 'live';
-        continue;
-      }
-      if (op === 'control.stopScript') {
-        return (ownerVariant && plan.deadVisualExitProcs.has(ownerVariant)) ? 'dead' : 'live';
-      }
-      if (op === 'procedures.call') {
-        if (b.inputs.arguments.some(exprReadsVisualState)) return 'live';
-        const v = b.inputs.variant;
-        if (procOverwriteVisual.has(v)) return 'dead';
-        if (procCleanVisual.has(v)) continue;
-        return 'live';
-      }
-      if (op === 'control.if') {
-        if (exprReadsVisualState(b.inputs.condition)) return 'live';
-        const tRes = scan(b.inputs.whenTrue.blocks, 0, depth + 1);
-        if (tRes === 'live') return 'live';
-        const fRes = b.inputs.whenFalse.blocks.length ? scan(b.inputs.whenFalse.blocks, 0, depth + 1) : 'fallthrough';
-        if (fRes === 'live') return 'live';
-        if (tRes === 'dead' && fRes === 'dead') return 'dead';
-        continue;
-      }
-      if (op === 'control.repeat') {
-        if (exprReadsVisualState(b.inputs.times)) return 'live';
-        // Loop might execute 0 times, so it cannot establish 'dead' on its own,
-        // but we must ensure the loop body doesn't read visual state first.
-        const bodyRes = scan(b.inputs.do.blocks, 0, depth + 1);
-        if (bodyRes === 'live') return 'live';
-        continue;
-      }
-      return 'live';
-    }
-    return 'fallthrough';
-  }
-
   function checkCont(contIdx: number): boolean {
     if (contIdx < 0) {
-      return Boolean(ownerVariant && plan.deadVisualExitProcs.has(ownerVariant));
+      if (ownerVariant) return plan.deadVisualExitProcs.has(ownerVariant);
+      return plan.deadVisualAtScriptExit;
     }
     const frame = continuations[contIdx];
     if (frame.kind === 'loop' && frame.loopBody) {
       // On loop back-edge, entering loopBody[0] must not read visual state before overwrite.
-      const backRes = scan(frame.loopBody, 0);
+      const backRes = scanVisualOutcome(frame.loopBody, 0, plan, ownerVariant, procOverwriteVisual, procCleanVisual);
       if (backRes === 'live') return false;
       if (backRes === 'fallthrough') {
         // Loop body falls through without overwriting -> only safe if after-loop is also dead.
-        const afterRes = scan(frame.blocks, frame.index);
+        const afterRes = scanVisualOutcome(frame.blocks, frame.index, plan, ownerVariant, procOverwriteVisual, procCleanVisual);
         if (afterRes === 'live') return false;
         if (afterRes === 'dead') return true;
         return checkCont(contIdx - 1);
       }
       // backRes === 'dead': also check exiting the loop.
     }
-    const res = scan(frame.blocks, frame.index);
+    const res = scanVisualOutcome(frame.blocks, frame.index, plan, ownerVariant, procOverwriteVisual, procCleanVisual);
     if (res === 'live') return false;
     if (res === 'dead') return true;
     return checkCont(contIdx - 1);
   }
 
-  const outcome = scan(blocks, startIndex);
+  const outcome = scanVisualOutcome(blocks, startIndex, plan, ownerVariant, procOverwriteVisual, procCleanVisual);
   if (outcome === 'dead') return true;
   if (outcome === 'fallthrough') return checkCont(continuations.length - 1);
   return false;
 }
 
+function isPureColorSeq(seq: any[], depth = 0): boolean {
+  if (depth > 8) return false;
+  for (const s of seq) {
+    const op = s.opcode;
+    if (op === 'pen.up' || op === 'pen.down' || op === 'pen.clear' || op === 'looks.hide') continue;
+    if (op === 'pen.setColor' || op === 'pen.setSize' || op === 'pen.changeSize' ||
+        op === 'pen.setParam' || op === 'pen.changeParam' ||
+        op === 'looks.setEffect' || op === 'looks.changeEffect' || op === 'looks.clearEffects' ||
+        op === 'var.set') {
+      if (exprReadsVisualState(s.inputs)) return false;
+      continue;
+    }
+    if (op === 'control.if') {
+      if (exprReadsVisualState(s.inputs.condition)) return false;
+      if (!isPureColorSeq(s.inputs.whenTrue.blocks, depth + 1)) return false;
+      if (!isPureColorSeq(s.inputs.whenFalse.blocks, depth + 1)) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 function bodyOverwritesVisualBeforeRead(body: any[], procOverwriteVisual: Set<string>): boolean {
   for (const b of body) {
     const op = b.opcode;
-    if (op === 'pen.up' || op === 'pen.down' || op === 'pen.clear') continue;
+    if (op === 'pen.up' || op === 'pen.down' || op === 'pen.clear' || op === 'looks.hide') continue;
     if (op === 'pen.setColor' || op === 'pen.setSize' || op === 'pen.changeSize' ||
         op === 'pen.setParam' || op === 'pen.changeParam' ||
         op === 'looks.setEffect' || op === 'looks.changeEffect' || op === 'looks.clearEffects' ||
@@ -445,12 +491,8 @@ function bodyOverwritesVisualBeforeRead(body: any[], procOverwriteVisual: Set<st
         ? bodyOverwritesVisualBeforeRead(b.inputs.whenFalse.blocks, procOverwriteVisual)
         : false;
       if (tOk && fOk) return true;
-      // If branch only does side-effect-free visual-safe ops (like setting colors/effects), allow continuing past it.
-      const pureColorIf = (seq: any[]) => seq.every(s =>
-        (s.opcode === 'pen.setColor' || s.opcode === 'pen.setSize' || s.opcode === 'pen.setParam' ||
-         s.opcode === 'looks.setEffect' || s.opcode === 'looks.clearEffects' || s.opcode === 'var.set') &&
-        !exprReadsVisualState(s.inputs));
-      if (pureColorIf(b.inputs.whenTrue.blocks) && pureColorIf(b.inputs.whenFalse.blocks)) continue;
+      // If branch only does side-effect-free visual-safe ops (including nested color ifs), allow continuing past it.
+      if (isPureColorSeq(b.inputs.whenTrue.blocks) && isPureColorSeq(b.inputs.whenFalse.blocks)) continue;
       return false;
     }
     return false;
@@ -458,19 +500,86 @@ function bodyOverwritesVisualBeforeRead(body: any[], procOverwriteVisual: Set<st
   return false;
 }
 
+// Prove that a target starts hidden and is guaranteed hidden at every yield,
+// broadcast/clone boundary, and script exit so its visual state cannot be
+// observed on screen between scripts or frames.
+function isTargetHiddenBetweenScripts(target: any): boolean {
+  if (target.visible) return false;
+  const YIELD_OR_ESCAPE = new Set([
+    'control.wait', 'control.waitUntil', 'event.broadcastAndWait',
+    'sound.playUntilDone', 'control.createClone', 'sensing.askAndWait',
+  ]);
+  // Greatest fixed point: procedures that preserve hidden=true from entry to exit
+  // and never yield/escape while visible.
+  const hiddenPreservingProcs = new Set<string>(target.procedures.map((p: any) => p.variant));
+  const checkSeq = (seq: any[], startVis: boolean, allowedProcs: Set<string>, depth = 0): { ok: boolean; vis: boolean } => {
+    if (depth > 16) return { ok: false, vis: true };
+    let vis = startVis;
+    for (const b of seq) {
+      const op = b.opcode;
+      if (op === 'looks.show') {
+        vis = true;
+      } else if (op === 'looks.hide') {
+        vis = false;
+      } else if (op === 'control.stopScript') {
+        if (vis) return { ok: false, vis: true };
+        return { ok: true, vis: false };
+      } else if (YIELD_OR_ESCAPE.has(op)) {
+        if (vis) return { ok: false, vis: true };
+      } else if (op === 'procedures.call') {
+        if (vis || !allowedProcs.has(b.inputs.variant)) return { ok: false, vis: true };
+      } else if (op === 'control.if') {
+        const t = checkSeq(b.inputs.whenTrue.blocks, vis, allowedProcs, depth + 1);
+        if (!t.ok) return { ok: false, vis: true };
+        const f = b.inputs.whenFalse.blocks.length
+          ? checkSeq(b.inputs.whenFalse.blocks, vis, allowedProcs, depth + 1)
+          : { ok: true, vis };
+        if (!f.ok) return { ok: false, vis: true };
+        vis = t.vis || f.vis;
+      } else if (op === 'control.repeat' || op === 'control.while' || op === 'control.forever') {
+        if (vis) return { ok: false, vis: true };
+        const body = checkSeq(b.inputs.do.blocks, false, allowedProcs, depth + 1);
+        if (!body.ok || body.vis) return { ok: false, vis: true };
+        vis = false;
+      }
+    }
+    return { ok: true, vis };
+  };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const p of target.procedures) {
+      if (!hiddenPreservingProcs.has(p.variant)) continue;
+      const res = checkSeq(p.body || [], false, hiddenPreservingProcs);
+      if (!res.ok || res.vis) {
+        hiddenPreservingProcs.delete(p.variant);
+        changed = true;
+      }
+    }
+  }
+  for (const s of target.scripts) {
+    const res = checkSeq(s.body || [], false, hiddenPreservingProcs);
+    if (!res.ok || res.vis) return false;
+  }
+  return true;
+}
+
 export function analyzeTargetLift(target: any, externallyObserved: boolean, freeProcs: Set<string>, enabled: boolean): TargetLiftPlan {
   const positioners = new Map<string, PositionerInfo>();
   const movers = new Map<string, MoverInfo>();
   const deadInitialTurns = new Map<string, number>();
   const procOverwriteVisual = new Set<string>();
+  const procCleanEntry = new Set<string>();
   const deadVisualExitProcs = new Set<string>();
   const plan: TargetLiftPlan = {
     enabled,
     externallyObserved,
+    deadVisualAtScriptExit: false,
     positioners,
     movers,
     deadInitialTurns,
     procOverwriteVisual,
+    procCleanEntry,
     deadVisualExitProcs,
     usedPosVariants: new Set(),
     usedPosDirVariants: new Set(),
@@ -511,11 +620,38 @@ export function analyzeTargetLift(target: any, externallyObserved: boolean, free
     }
   }
 
+  // Greatest fixed point of procedures that never read visual state before
+  // overwriting it (safe to pass through when checking visual liveness).
+  for (const p of target.procedures) procCleanEntry.add(p.variant);
+  let cleanChanged = true;
+  while (cleanChanged) {
+    cleanChanged = false;
+    for (const p of target.procedures) {
+      if (!procCleanEntry.has(p.variant)) continue;
+      if (procOverwriteVisual.has(p.variant)) continue;
+      const res = scanVisualOutcome(p.body || [], 0, plan, null, procOverwriteVisual, procCleanEntry);
+      if (res === 'live') {
+        procCleanEntry.delete(p.variant);
+        cleanChanged = true;
+      }
+    }
+  }
+
+  // A sprite whose visual state is unobserved externally, that stays hidden across
+  // all script boundaries and yields, and whose scripts never read visual state
+  // before overwriting it has dead visual state at every script exit.
+  if (!externallyObserved && isTargetHiddenBetweenScripts(target)) {
+    const allScriptsClean = target.scripts.every((s: any) =>
+      scanVisualOutcome(s.body || [], 0, plan, null, procOverwriteVisual, procCleanEntry) !== 'live');
+    if (allScriptsClean) {
+      plan.deadVisualAtScriptExit = true;
+    }
+  }
+
   // A procedure's exit has dead visual state if:
   // - this sprite's visual/position state is not externally observed
-  // - this procedure never shows the sprite or performs sensing
   // - every call site to this procedure in the target has dead visual state after it
-  //   (following enclosing if/repeat continuations)
+  //   (following enclosing if/repeat continuations and script exits when deadVisualAtScriptExit)
   if (!externallyObserved) {
     const callSites = new Map<string, { blocks: any[]; index: number; owner: string | null; conts: ContinuationFrame[] }[]>();
     function collectCalls(blocks: any[], owner: string | null, conts: ContinuationFrame[]) {
@@ -530,8 +666,11 @@ export function analyzeTargetLift(target: any, externallyObserved: boolean, free
           const nextConts: ContinuationFrame[] = [...conts, { kind: 'seq', blocks, index: i + 1 }];
           if (b.inputs?.whenTrue?.blocks) collectCalls(b.inputs.whenTrue.blocks, owner, nextConts);
           if (b.inputs?.whenFalse?.blocks) collectCalls(b.inputs.whenFalse.blocks, owner, nextConts);
-        } else if (b.opcode === 'control.repeat') {
+        } else if (b.opcode === 'control.repeat' || b.opcode === 'control.while') {
           const loopConts: ContinuationFrame[] = [...conts, { kind: 'loop', blocks, index: i + 1, loopBody: b.inputs?.do?.blocks || [] }];
+          if (b.inputs?.do?.blocks) collectCalls(b.inputs.do.blocks, owner, loopConts);
+        } else if (b.opcode === 'control.forever') {
+          const loopConts: ContinuationFrame[] = [{ kind: 'loop', blocks: [], index: 0, loopBody: b.inputs?.do?.blocks || [] }];
           if (b.inputs?.do?.blocks) collectCalls(b.inputs.do.blocks, owner, loopConts);
         } else {
           for (const key of ['do', 'whenTrue', 'whenFalse']) {
@@ -543,23 +682,17 @@ export function analyzeTargetLift(target: any, externallyObserved: boolean, free
     for (const s of target.scripts) collectCalls(s.body, null, []);
     for (const p of target.procedures) collectCalls(p.body, p.variant, []);
 
-    // Greatest fixed point over candidate procedures (no show/sensing).
-    // Note: warp loop procedures (like bone batch drawers) can also have dead visual exits
-    // even if they take _ctx for fuel checks, as long as they never yield/show/sense.
-    const candidates = new Set<string>();
+    // Greatest fixed point over all called procedures.
     for (const p of target.procedures) {
-      if (hasOpcode(p.body, op => op === 'looks.show' || op.startsWith('sensing.') ||
-          op === 'control.wait' || op === 'event.broadcastAndWait' || op === 'sound.playUntilDone')) continue;
-      if (callSites.has(p.variant)) candidates.add(p.variant);
+      if (callSites.has(p.variant)) deadVisualExitProcs.add(p.variant);
     }
-    for (const v of candidates) deadVisualExitProcs.add(v);
     let changed = true;
     while (changed) {
       changed = false;
       for (const v of [...deadVisualExitProcs]) {
         const sites = callSites.get(v) || [];
         const ok = sites.every(({ blocks, index, owner, conts }) =>
-          visualStateDeadAfter(blocks, index + 1, plan, owner, procOverwriteVisual, deadVisualExitProcs, conts));
+          visualStateDeadAfter(blocks, index + 1, plan, owner, procOverwriteVisual, procCleanEntry, conts));
         if (!ok) {
           deadVisualExitProcs.delete(v);
           changed = true;
@@ -587,10 +720,45 @@ export function canUsePositionerPos(
     if (!isConstNotEqual(stampArg, info.stampRequiredValue)) return null;
   }
 
-  const dead = visualStateDeadAfter(blocks, index + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations);
+  const dead = visualStateDeadAfter(blocks, index + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.procCleanEntry, continuations);
   if (!dead) return null;
   plan.usedPosVariants.add(info.variant);
   return info;
+}
+
+export function canSinkPositionerIntoIf(
+  blocks: any[],
+  index: number,
+  callBlock: any,
+  plan: TargetLiftPlan,
+  ownerVariant: string | null,
+  continuations: ContinuationFrame[] = [],
+  procVarWrites?: Set<string>,
+): { info: PositionerInfo; trueDead: boolean; falseDead: boolean } | null {
+  if (!plan.enabled || !callBlock || callBlock.opcode !== 'procedures.call') return null;
+  if (index + 1 >= blocks.length) return null;
+  const next = blocks[index + 1];
+  if (next.opcode !== 'control.if') return null;
+  const info = plan.positioners.get(callBlock.inputs.variant);
+  if (!info || info.stampParamIndex === -2) return null;
+  if (info.stampParamIndex >= 0) {
+    const stampArg = callBlock.inputs.arguments[info.stampParamIndex];
+    if (!isConstNotEqual(stampArg, info.stampRequiredValue)) return null;
+  }
+  const cond = next.inputs.condition;
+  if (exprReadsVisualState(cond) || exprReadsPosOrDir(cond)) return null;
+  if (procVarWrites && procVarWrites.size > 0 &&
+      hasOpcode(cond, (op, n) => op === 'var.read' && procVarWrites.has(n.inputs?.variable?.id))) {
+    return null;
+  }
+  const nextConts: ContinuationFrame[] = [...continuations, { kind: 'seq', blocks, index: index + 2 }];
+  const tBlocks = next.inputs?.whenTrue?.blocks || [];
+  const fBlocks = next.inputs?.whenFalse?.blocks || [];
+  const trueDead = visualStateDeadAfter(tBlocks, 0, plan, ownerVariant, plan.procOverwriteVisual, plan.procCleanEntry, nextConts);
+  const falseDead = visualStateDeadAfter(fBlocks, 0, plan, ownerVariant, plan.procOverwriteVisual, plan.procCleanEntry, nextConts);
+  if (!trueDead && !falseDead) return null;
+  plan.usedPosVariants.add(info.variant);
+  return { info, trueDead, falseDead };
 }
 
 export function canUseMoverPos(
@@ -604,7 +772,7 @@ export function canUseMoverPos(
   if (!plan.enabled || !callBlock || callBlock.opcode !== 'procedures.call') return null;
   const mv = plan.movers.get(callBlock.inputs.variant);
   if (!mv) return null;
-  const dead = visualStateDeadAfter(blocks, index + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations);
+  const dead = visualStateDeadAfter(blocks, index + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.procCleanEntry, continuations);
   if (!dead) return null;
   plan.usedMoverPosVariants.add(mv.variant);
   plan.usedPosVariants.add(mv.positionerVariant);
@@ -627,7 +795,7 @@ export function matchProcSegment(
   if (!mover) return null;
   if (blocks[index + 2].opcode !== 'pen.up') return null;
 
-  const deadAfter = visualStateDeadAfter(blocks, index + 3, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations);
+  const deadAfter = visualStateDeadAfter(blocks, index + 3, plan, ownerVariant, plan.procOverwriteVisual, plan.procCleanEntry, continuations);
   if (deadAfter) {
     plan.usedSegVariants.add(mover.variant);
     plan.usedPosVariants.add(mover.positionerVariant);
@@ -663,7 +831,7 @@ export function matchPenDownTree(
 
   const hasTrailingPenUp = index + 2 < blocks.length && blocks[index + 2].opcode === 'pen.up';
   const tailStart = hasTrailingPenUp ? index + 3 : index + 2;
-  const tailDead = visualStateDeadAfter(blocks, tailStart, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations);
+  const tailDead = visualStateDeadAfter(blocks, tailStart, plan, ownerVariant, plan.procOverwriteVisual, plan.procCleanEntry, continuations);
 
   // Confirm that if a branch omits an in-branch pen.up, an enclosing pen.up
   // follows with no intervening pen/motion ops.
@@ -715,7 +883,7 @@ export function matchPenDownTree(
       return true;
     }
     if (rest[0].opcode === 'pen.up') {
-      const restDead = visualStateDeadAfter(seq, k + 2, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs,
+      const restDead = visualStateDeadAfter(seq, k + 2, plan, ownerVariant, plan.procOverwriteVisual, plan.procCleanEntry,
         [...continuations, { kind: 'seq', blocks, index: tailStart }]);
       const suffix = restDead ? '__seg' : '__seg_vis';
       segCalls.set(call, suffix);
@@ -822,7 +990,7 @@ export function matchDirectSegment(
 
   // Check if visual state (direction/costume/size) is dead after this segment (only relevant when !hasStamp).
   const visualDeadAfter = !hasStamp && !plan.externallyObserved &&
-    visualStateDeadAfter(blocks, endIndex + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs);
+    visualStateDeadAfter(blocks, endIndex + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.procCleanEntry);
 
   return {
     endIndex,
@@ -1017,7 +1185,7 @@ export function matchPosStrokeRepeat(
   }
 
   // Visual state (costume/size) must be dead after the repeat loop.
-  if (!visualStateDeadAfter(blocks, repeatIndex + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.deadVisualExitProcs, continuations)) {
+  if (!visualStateDeadAfter(blocks, repeatIndex + 1, plan, ownerVariant, plan.procOverwriteVisual, plan.procCleanEntry, continuations)) {
     return null;
   }
 

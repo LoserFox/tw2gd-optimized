@@ -7,6 +7,7 @@ import { wrapLines, namespaceMath } from './readability.ts';
 import {
   analyzeTargetLift,
   canUsePositionerPos,
+  canSinkPositionerIntoIf,
   canUseMoverPos,
   matchProcSegment,
   matchPenDownTree,
@@ -1963,6 +1964,31 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               invalidateKnownForCall(a.variant);
               invalidateTrigForEffects(procEffects.get(a.variant));
             }
+            continue;
+          }
+          const sinkPos = canSinkPositionerIntoIf(blocks, index, b, liftPlan, owner?.variant || null, liftConts, procEffects.get(a.variant)?.written);
+          if (sinkPos) {
+            const ifBlock = blocks[index + 1];
+            const ia = ifBlock.inputs;
+            emit(`if ${readability.formatData ? statementExpr(expr(ia.condition)) : expr(ia.condition)}:`);
+            const savedFoldDir = foldedInitialDir;
+            const savedKnown = new Set(knownFloatVars);
+            liftConts.push({ kind: 'seq', blocks, index: index + 2 });
+            stack([b, ...(ia.whenTrue?.blocks || [])], depth + 1, true);
+            const afterTrue = new Set(knownFloatVars);
+            knownFloatVars.clear();
+            for (const k of savedKnown) knownFloatVars.add(k);
+            foldedInitialDir = savedFoldDir;
+            emit('else:');
+            stack([b, ...(ia.whenFalse?.blocks || [])], depth + 1, true);
+            const afterFalse = new Set(knownFloatVars);
+            knownFloatVars.clear();
+            for (const k of afterTrue) if (afterFalse.has(k)) knownFloatVars.add(k);
+            liftConts.pop();
+            foldedInitialDir = null;
+            reuseCache.clear();
+            listBaseCache.clear();
+            index += 1;
             continue;
           }
           const moverPos = canUseMoverPos(blocks, index, b, liftPlan, owner?.variant || null, liftConts);

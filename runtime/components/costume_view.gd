@@ -18,6 +18,8 @@ var _sparse_size := Vector2i.ZERO
 var _trim_rect := Vector4i(0, 0, 0, 0)
 var _material_dirty := false
 var _effects_zero := true
+var _effects_dict_dirty := false
+var _ghost_eff := 0.0
 var _ghost_alpha := 1.0
 var _has_non_ghost := false
 var _has_warp := false
@@ -29,9 +31,17 @@ static var _axes := {}
 static var _nonwarp_cache := {}
 const _BRI100_PARAMS: Array = [0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, Vector2.ZERO]
 
+func sync_effects_dict() -> Dictionary:
+	if _effects_dict_dirty:
+		effects["brightness"] = _bri_eff
+		effects["color"] = _hue_eff
+		effects["ghost"] = _ghost_eff
+		_effects_dict_dirty = false
+	return effects
+
 func nonwarp_stamp_params() -> Array:
 	if _nonwarp_params_dirty:
-		var g: float = effects.ghost
+		var g: float = _ghost_eff
 		if _hue_eff == 0.0 and _bri_eff == 100.0 and g == 0.0:
 			_nonwarp_params = _BRI100_PARAMS
 		else:
@@ -130,6 +140,8 @@ func flush_material(actor) -> void:
 		_sync_material(actor, "", false)
 
 func set_effect(actor, effect: String, value: float, relative := false) -> void:
+	if _effects_dict_dirty:
+		sync_effects_dict()
 	if not effects.has(effect):
 		return
 	var next_val: float = (effects[effect] if relative else 0.0) + value
@@ -142,6 +154,7 @@ func set_effect(actor, effect: String, value: float, relative := false) -> void:
 	effects[effect] = next_val
 	_effects_zero = false
 	if effect == "ghost":
+		_ghost_eff = next_val
 		_ghost_alpha = 1.0 - next_val / 100.0
 		_nonwarp_params_dirty = true
 	elif effect == "color":
@@ -169,6 +182,8 @@ func set_effect(actor, effect: String, value: float, relative := false) -> void:
 		_material_dirty = true
 
 func _sync_material(actor, effect: String, refresh: bool) -> void:
+	if _effects_dict_dirty:
+		sync_effects_dict()
 	var ghost_alpha := 1.0 - clampf(effects.ghost, 0.0, 100.0) / 100.0
 	if ghost_alpha <= 0.0 and _sparse_size == Vector2i.ZERO:
 		material = null
@@ -211,6 +226,7 @@ func clear_effects(actor) -> void:
 		_hue_eff = 0.0
 	if _ghost_alpha != 1.0:
 		effects["ghost"] = 0.0
+		_ghost_eff = 0.0
 		_ghost_alpha = 1.0
 	if _has_warp:
 		effects["fisheye"] = 0.0
@@ -219,6 +235,7 @@ func clear_effects(actor) -> void:
 		effects["mosaic"] = 0.0
 		_has_warp = false
 	_effects_zero = true
+	_effects_dict_dirty = false
 	_has_non_ghost = false
 	_nonwarp_params_dirty = true
 	if actor.visible:
