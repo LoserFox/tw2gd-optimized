@@ -230,6 +230,8 @@ func sound_stream(index: int) -> AudioStream:
 var stage
 var clock
 var is_clone := false
+var _active_threads: Dictionary = {}
+var _layer_idx: int = -1
 var edge_states := {}
 var _setup_complete := false
 var scratch_name := ""
@@ -953,8 +955,8 @@ func pen_draw_segment(x0: float, y0: float, x1: float, y1: float) -> void:
 			var diam: float = pc.pen_diameter
 			var ink: Color = pc.pen_ink
 			var off := 0.5 if diam == 1.0 or diam == 3.0 else 0.0
-			var ox: float = pen.stage_width * 0.5 + off
-			var oy: float = pen.stage_height * 0.5 - off
+			var ox: float = _half_w + off
+			var oy: float = _half_h - off
 			var p0 := Vector2(x0 + ox, oy - y0)
 			var p1 := Vector2(x1 + ox, oy - y1)
 			pen.has_ink = true
@@ -986,8 +988,8 @@ func pen_draw_segment_from_current(x1: float, y1: float) -> void:
 			var diam: float = pc.pen_diameter
 			var ink: Color = pc.pen_ink
 			var off := 0.5 if diam == 1.0 or diam == 3.0 else 0.0
-			var ox: float = pen.stage_width * 0.5 + off
-			var oy: float = pen.stage_height * 0.5 - off
+			var ox: float = _half_w + off
+			var oy: float = _half_h - off
 			var p0 := Vector2(x0 + ox, oy - y0)
 			var p1 := Vector2(x1 + ox, oy - y1)
 			pen.has_ink = true
@@ -1026,8 +1028,8 @@ func pen_draw_segments(segments: PackedVector2Array) -> void:
 			var diam: float = pc.pen_diameter
 			var ink: Color = pc.pen_ink
 			var off := 0.5 if diam == 1.0 or diam == 3.0 else 0.0
-			var ox: float = pen.stage_width * 0.5 + off
-			var oy: float = pen.stage_height * 0.5 - off
+			var ox: float = _half_w + off
+			var oy: float = _half_h - off
 			var all_aligned := true
 			var k := 0
 			while k + 1 < n:

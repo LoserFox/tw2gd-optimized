@@ -18,6 +18,9 @@ var direct_root: Node2D
 var display_sprite: Sprite2D
 var _direct_mode := false
 var _direct_cmds: Array = []
+var _analytic_shared := false
+var _single_batch_ci := RID()
+var _single_batch_parent := RID()
 var _target_parent_ci: RID
 var premul_material: ShaderMaterial
 var patch_vp: SubViewport
@@ -373,6 +376,8 @@ func _release_active_items() -> void:
 		RenderingServer.canvas_item_set_visible(ci, false)
 		item_pool.append(ci)
 	active_items.clear()
+	_single_batch_ci = RID()
+	_single_batch_parent = RID()
 	shader_pool_cursor = 0
 
 func _acquire_shader_material_idx() -> int:
@@ -391,13 +396,14 @@ func _acquire_shader_material() -> ShaderMaterial:
 func clear_ink() -> void:
 	has_ink = false
 	_invalidate_gpu_cache()
-	analytic_flushed.clear()
+	analytic_flushed = []
+	_analytic_shared = false
 	analytic_valid = true
 	if cpu_ink:
 		cpu_ink.fill(Color(0,0,0,0))
 	cpu_pending.clear()
 	pending.clear()
-	_direct_cmds.clear()
+	_direct_cmds = []
 	clear_pending = true
 	if trace_enabled:
 		trace_events.append(["clear"])
@@ -789,11 +795,24 @@ static var _EMPTY_INTS := PackedInt32Array()
 static var _EMPTY_FLOATS := PackedFloat32Array()
 var _dot_col_buf := PackedColorArray([Color.WHITE])
 
-func _build_draw_list(skip_analytic_count: int = 0) -> void:
-	_release_active_items()
-	if pending.is_empty():
+func _build_draw_list(skip_analytic_count: int = 0, clear_direct: bool = false) -> void:
+	var cmds: Array = pending
+	if clear_direct:
+		pending = []
+		_direct_cmds = cmds
+	var reused := false
+	if not cmds.is_empty() and active_items.size() == 1 and _single_batch_ci.is_valid() and active_items[0] == _single_batch_ci and _single_batch_parent == _target_parent_ci:
+		RenderingServer.canvas_item_clear(_single_batch_ci)
+		reused = true
+	else:
+		_release_active_items()
+	if cmds.is_empty():
+		if clear_direct:
+			analytic_flushed = []
+			_analytic_shared = false
 		return
-	_ensure_batch_resources()
+	if not reused:
+		_ensure_batch_resources()
 	if param_count > MAX_PARAM_SLOTS - 16:
 		param_map.clear()
 		param_map[Vector3(0.0, 0.0, 1.0)] = 0
@@ -803,14 +822,14 @@ func _build_draw_list(skip_analytic_count: int = 0) -> void:
 		_last_p_alpha = 1.0
 		_last_p_slot = 0
 	atlas_full_this_frame = false
-	var draw_order := 0
-	var batch_ci := RID()
+	var draw_order := 1 if reused else 0
+	var batch_ci := _single_batch_ci if reused else RID()
 	var xf_is_identity := true
 	var atlas_rid: RID = atlas_texture.get_rid()
 	var mat_rid: RID = param_material.get_rid()
 	var last_tex: Texture2D = null
-	var last_entry: Variant = null
-	for cmd in pending:
+	var last_entry: Array = []
+	for cmd in cmds:
 		var kind: int = cmd[0]
 		if kind == 0:
 			if not batch_ci.is_valid():
@@ -903,14 +922,21 @@ func _build_draw_list(skip_analytic_count: int = 0) -> void:
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
 				continue
 			var tex: Texture2D = cmd[1]
-			var entry: Variant
+			var entry: Array
 			if tex == last_tex:
 				entry = last_entry
 			else:
-				entry = _atlas_lookup(tex)
+				var looked: Variant = _atlas_lookup(tex)
+				if looked == null:
+					last_tex = tex
+					last_entry = []
+					batch_ci = RID()
+					draw_order = _emit_standalone_stamp(cmd, draw_order)
+					continue
+				entry = looked
 				last_tex = tex
 				last_entry = entry
-			if entry == null:
+			if entry.is_empty():
 				batch_ci = RID()
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
 				continue
@@ -942,6 +968,7 @@ func _build_draw_list(skip_analytic_count: int = 0) -> void:
 			var xf: Transform2D = cmd[2]
 			var rw := -w if cmd[5] else w
 			var rh := -h if cmd[6] else h
+			var src_rect: Rect2 = entry[8]
 			if xf.x.y == 0.0 and xf.y.x == 0.0 and xf.x.x > 0.0 and xf.y.y > 0.0:
 				if not xf_is_identity:
 					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
@@ -956,11 +983,17 @@ func _build_draw_list(skip_analytic_count: int = 0) -> void:
 					rx -= rsw
 				if rsh < 0.0:
 					ry -= rsh
-				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(rx, ry, rsw, rsh), atlas_rid, entry[8], _slot_colors[slot])
+				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(rx, ry, rsw, rsh), atlas_rid, src_rect, _slot_colors[slot])
 			else:
 				RenderingServer.canvas_item_add_set_transform(batch_ci, xf)
 				xf_is_identity = false
-				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(x0, y0, rw, rh), atlas_rid, entry[8], _slot_colors[slot])
+				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(x0, y0, rw, rh), atlas_rid, src_rect, _slot_colors[slot])
+	if active_items.size() == 1 and batch_ci.is_valid():
+		_single_batch_ci = batch_ci
+		_single_batch_parent = _target_parent_ci
+	else:
+		_single_batch_ci = RID()
+		_single_batch_parent = RID()
 	if atlas_dirty:
 		atlas_texture.update(atlas_image)
 		atlas_dirty = false
@@ -968,16 +1001,31 @@ func _build_draw_list(skip_analytic_count: int = 0) -> void:
 		param_texture.update(param_image)
 		param_dirty = false
 	if analytic_enabled and analytic_valid:
-		var new_count := pending.size() - skip_analytic_count
-		if analytic_flushed.size() + new_count > ANALYTIC_MAX_OPS:
-			analytic_valid = false
-			analytic_flushed.clear()
-		elif skip_analytic_count == 0:
-			analytic_flushed.append_array(pending)
+		if clear_direct:
+			if cmds.size() > ANALYTIC_MAX_OPS:
+				analytic_valid = false
+				analytic_flushed = []
+				_analytic_shared = false
+			else:
+				analytic_flushed = cmds
+				_analytic_shared = true
 		else:
-			for ai in range(skip_analytic_count, pending.size()):
-				analytic_flushed.append(pending[ai])
-	pending.clear()
+			var new_count := cmds.size() - skip_analytic_count
+			if analytic_flushed.size() + new_count > ANALYTIC_MAX_OPS:
+				analytic_valid = false
+				analytic_flushed = []
+				_analytic_shared = false
+			else:
+				if _analytic_shared:
+					analytic_flushed = analytic_flushed.duplicate()
+					_analytic_shared = false
+				if skip_analytic_count == 0:
+					analytic_flushed.append_array(cmds)
+				else:
+					for ai in range(skip_analytic_count, cmds.size()):
+						analytic_flushed.append(cmds[ai])
+	if not clear_direct:
+		pending.clear()
 
 func _process(_delta: float) -> void:
 	if headless or in_flight or (pending.is_empty() and not clear_pending):
@@ -987,8 +1035,7 @@ func _process(_delta: float) -> void:
 		display_sprite.visible = false
 		_target_parent_ci = direct_root.get_canvas_item()
 		clear_pending = false
-		_direct_cmds = pending.duplicate()
-		_build_draw_list()
+		_build_draw_list(0, true)
 		return
 	var skip_analytic := 0
 	if _direct_mode:
@@ -996,7 +1043,7 @@ func _process(_delta: float) -> void:
 		display_sprite.visible = true
 		if not _direct_cmds.is_empty():
 			skip_analytic = _direct_cmds.size()
-			var merged := _direct_cmds
+			var merged := _direct_cmds.duplicate()
 			merged.append_array(pending)
 			pending = merged
 			_direct_cmds = []
@@ -1004,7 +1051,7 @@ func _process(_delta: float) -> void:
 	else:
 		surface.render_target_clear_mode = SubViewport.CLEAR_MODE_NEVER
 	_target_parent_ci = canvas_root.get_canvas_item()
-	_build_draw_list(skip_analytic)
+	_build_draw_list(skip_analytic, false)
 	in_flight = true
 	surface.render_target_update_mode = SubViewport.UPDATE_ONCE
 
@@ -1023,7 +1070,7 @@ func flush_gpu() -> void:
 		display_sprite.visible = true
 		if not _direct_cmds.is_empty():
 			skip_analytic = _direct_cmds.size()
-			var merged := _direct_cmds
+			var merged := _direct_cmds.duplicate()
 			merged.append_array(pending)
 			pending = merged
 			_direct_cmds = []

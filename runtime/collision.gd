@@ -13,6 +13,10 @@ static var _tex_summary_cache: Dictionary = {}
 static var _actor_pts_cache: Dictionary = {}
 static var _ana_covered := PackedByteArray()
 static var _ana_uncertain := PackedByteArray()
+static var _cached_targets_in: Array = []
+static var _cached_target_keys_list: Array[int] = []
+static var _cached_target_rgbs: Array[Vector3i] = []
+static var _cached_target_key_set: Dictionary = {}
 const ANALYTIC_MAX_TEX_PIXELS := 262144
 const ANALYTIC_MARGIN := 1.25
 
@@ -1307,16 +1311,29 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 		else:
 			_record_analytic_fallback(clock, "sprite_candidate")
 			return null
-	# Parse target colors once.
-	var target_keys_list: Array[int] = []
-	var target_rgbs: Array[Vector3i] = []
-	var target_key_set: Dictionary = {}
-	for value in targets:
-		var c := rgb(value)
-		var k := color_key(c.x, c.y, c.z)
-		target_keys_list.append(k)
-		target_rgbs.append(c)
-		target_key_set[k] = true
+	# Parse target colors once (1-slot cache for repeated identical target lists).
+	var target_keys_list: Array[int]
+	var target_rgbs: Array[Vector3i]
+	var target_key_set: Dictionary
+	if targets == _cached_targets_in and not _cached_target_keys_list.is_empty():
+		target_keys_list = _cached_target_keys_list
+		target_rgbs = _cached_target_rgbs
+		target_key_set = _cached_target_key_set
+	else:
+		target_keys_list = []
+		target_rgbs = []
+		target_key_set = {}
+		for value in targets:
+			var c := rgb(value)
+			var k := color_key(c.x, c.y, c.z)
+			target_keys_list.append(k)
+			target_rgbs.append(c)
+			target_key_set[k] = true
+		if targets.size() <= 8:
+			_cached_targets_in = targets.duplicate(true)
+			_cached_target_keys_list = target_keys_list
+			_cached_target_rgbs = target_rgbs
+			_cached_target_key_set = target_key_set
 	var white_key := color_key(255, 255, 255)
 	var results: Array[bool] = []
 	results.resize(targets.size())
@@ -1500,12 +1517,16 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 				var k := 0
 				var sr8 := 0; var sg8 := 0; var sb8 := 0
 				var is_target := false
+				var own_x0_pad := own_x0 - pad
+				var own_x1_pad := own_x1 + pad
+				var own_y0_pad := own_y0 - pad
+				var own_y1_pad := own_y1 + pad
 				for s_idx in range(seg_count - 1, -1, -1):
 					if remaining_keys.is_empty() or uncovered_count <= 0:
 						break
 					var p0: Vector2 = cmd[1] if kind == 0 else segs[s_idx * 2]
 					var p1: Vector2 = cmd[2] if kind == 0 else segs[s_idx * 2 + 1]
-					if maxf(p0.x, p1.x) + pad < own_x0 or minf(p0.x, p1.x) - pad > own_x1 or maxf(p0.y, p1.y) + pad < own_y0 or minf(p0.y, p1.y) - pad > own_y1:
+					if (p0.y < own_y0_pad and p1.y < own_y0_pad) or (p0.y > own_y1_pad and p1.y > own_y1_pad) or (p0.x < own_x0_pad and p1.x < own_x0_pad) or (p0.x > own_x1_pad and p1.x > own_x1_pad):
 						continue
 					if not color_parsed:
 						color_parsed = true

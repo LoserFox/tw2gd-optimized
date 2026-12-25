@@ -20,13 +20,15 @@ class ScriptThread extends RefCounted:
 
 var events = null
 var threads: Array = []
-var _thread_index: Dictionary = {}
 var _dead_hint := 2147483647
 var executable_actors: Array = []
 var _reversed_actors: Array = []
 var _reversed_dirty := true
 var _bcast_dirty := true
 var _bcast_dirty_keys: Dictionary = {}
+var _bcast_order_dirty_keys: Dictionary = {}
+var _bcast_order_dirty_scripts: Dictionary = {}
+var _layer_idx_dirty := true
 var _bcast_by_msg: Dictionary = {}
 var _bcast_multi: Dictionary = {}
 var _discard_jobs: Array = []
@@ -43,12 +45,18 @@ func timer_value() -> float:
 	var timer_frame := maxi(0,frame-1) if edge_polling else frame
 	return (roundf(timer_frame*1000.0/Engine.physics_ticks_per_second)-roundf(timer_start*1000.0/Engine.physics_ticks_per_second))/1000.0
 
+func _reindex_layers(from_idx: int = 0) -> void:
+	var n := executable_actors.size()
+	for i in range(from_idx, n):
+		executable_actors[i]._layer_idx = i
+
 func _ready() -> void:
 	initialize_rng()
 	initialize_input()
 	actors = get_children()
 	executable_actors = actors.duplicate()
 	executable_actors.sort_custom(func(a,b): return a.z_index<b.z_index)
+	_reindex_layers(0)
 	_reversed_dirty = true
 	for actor in actors:
 		actor.initialize()
@@ -98,29 +106,25 @@ func _acquire_thread(actor: Node, site: String, callback: Callable, is_sync: boo
 	return job
 
 func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sync := false, is_stepper := false):
-	var by_site: Variant = _thread_index.get(actor)
-	if by_site != null:
-		var idx: int = by_site.get(site, -1)
-		if idx >= 0 and idx < threads.size():
-			var previous: ScriptThread = threads[idx]
-			if previous.actor == actor and previous.site == site:
-				if not restart:
-					if previous.state != 5:
-						return null
-				else:
-					var job := _acquire_thread(actor, site, callback, is_sync, is_stepper)
-					job.by_site = by_site
-					previous.restarted = true
-					if previous != current_thread:
-						cancel_thread(previous, true)
-					threads[idx] = job
-					return job
+	var by_site: Dictionary = actor._active_threads
+	var idx: int = by_site.get(site, -1)
+	if idx >= 0 and idx < threads.size():
+		var previous: ScriptThread = threads[idx]
+		if previous.actor == actor and previous.site == site:
+			if not restart:
+				if previous.state != 5:
+					return null
+			else:
+				var job := _acquire_thread(actor, site, callback, is_sync, is_stepper)
+				job.by_site = by_site
+				previous.restarted = true
+				if previous != current_thread:
+					cancel_thread(previous, true)
+				threads[idx] = job
+				return job
 	var job := _acquire_thread(actor, site, callback, is_sync, is_stepper)
 	var new_idx := threads.size()
 	threads.append(job)
-	if by_site == null:
-		by_site = {}
-		_thread_index[actor] = by_site
 	job.by_site = by_site
 	by_site[site] = new_idx
 	return job
@@ -176,11 +180,14 @@ func _rebuild_bcast() -> void:
 	_bcast_by_msg.clear()
 	_bcast_multi.clear()
 	_bcast_dirty_keys.clear()
+	_bcast_order_dirty_keys.clear()
+	_bcast_order_dirty_scripts.clear()
 	var actor_counts: Dictionary = {}
 	for i in range(executable_actors.size() - 1, -1, -1):
 		var actor = executable_actors[i]
 		var handlers: Dictionary = actor.get_broadcast_handlers()
 		if not handlers.is_empty():
+			var by_site: Dictionary = actor._active_threads
 			for k in handlers:
 				var arr = _bcast_by_msg.get(k)
 				if arr == null:
@@ -188,7 +195,7 @@ func _rebuild_bcast() -> void:
 					_bcast_by_msg[k] = arr
 				var list: Array = handlers[k]
 				for h in list:
-					arr.append([actor, h[0], h[1], h[2], h[3]])
+					arr.append([actor, h[0], h[1], h[2], h[3], by_site])
 				var c: int = actor_counts.get(k, 0) + 1
 				actor_counts[k] = c
 				if c > 1:
@@ -217,8 +224,9 @@ func _rebuild_bcast_key(message: String) -> void:
 			var list: Variant = handlers.get(message)
 			if list != null:
 				count += 1
+				var by_site: Dictionary = actor._active_threads
 				for h in list:
-					arr.append([actor, h[0], h[1], h[2], h[3]])
+					arr.append([actor, h[0], h[1], h[2], h[3], by_site])
 		elif actor.get_broadcast_keys().has(message):
 			count += 1
 			arr.append([actor])
@@ -232,6 +240,31 @@ func _rebuild_bcast_key(message: String) -> void:
 		else:
 			_bcast_multi.erase(message)
 	_bcast_dirty_keys.erase(message)
+	_bcast_order_dirty_keys.erase(message)
+	_bcast_order_dirty_scripts.clear()
+
+func _sort_bcast_key(message: String) -> void:
+	_bcast_order_dirty_keys.erase(message)
+	_bcast_order_dirty_scripts.clear()
+	var arr: Variant = _bcast_by_msg.get(message)
+	if arr == null:
+		return
+	if _layer_idx_dirty:
+		var en := executable_actors.size()
+		for i in en:
+			executable_actors[i]._layer_idx = i
+		_layer_idx_dirty = false
+	var n: int = arr.size()
+	for i in range(1, n):
+		var item: Array = arr[i]
+		var key_layer: int = item[0]._layer_idx
+		var j := i - 1
+		if arr[j][0]._layer_idx >= key_layer:
+			continue
+		while j >= 0 and arr[j][0]._layer_idx < key_layer:
+			arr[j + 1] = arr[j]
+			j -= 1
+		arr[j + 1] = item
 
 func _rebuild_poll() -> void:
 	_poll_actors.clear()
@@ -426,8 +459,8 @@ func stop_all(job: ScriptThread) -> void:
 	job.stopped = true
 	cancel_thread(job)
 	threads = []
-	_thread_index.clear()
 	for actor in actors.duplicate():
+		actor._active_threads.clear()
 		if actor.is_clone:
 			remove_clone(actor, null)
 		else:
@@ -449,14 +482,53 @@ func _dispatch_broadcast(jobs: Array, message: String) -> void:
 		_rebuild_bcast()
 	elif not _bcast_dirty_keys.is_empty() and _bcast_dirty_keys.has(message):
 		_rebuild_bcast_key(message)
+	elif not _bcast_order_dirty_keys.is_empty() and _bcast_order_dirty_keys.has(message):
+		_sort_bcast_key(message)
 	var targets: Variant = _bcast_by_msg.get(message)
 	if targets == null:
 		return
 	var collect := not is_same(jobs, _discard_jobs)
+	var pool := _thread_pool
+	var cur := current_thread
 	for entry in targets:
-		if entry.size() == 5:
-			var job = enqueue(entry[0], entry[1], entry[2], true, entry[3], entry[4])
-			if collect and job != null:
+		if entry.size() == 6:
+			var actor: Node = entry[0]
+			var site: String = entry[1]
+			var is_sync: bool = entry[3]
+			var is_stepper: bool = entry[4]
+			var by_site: Dictionary = entry[5]
+			var job: ScriptThread
+			if (is_sync or is_stepper) and not pool.is_empty():
+				job = pool.pop_back()
+				job.state = 0
+				job.stopped = false
+				job.restarted = false
+				job.pc = 0
+				job.deadline = 0
+				job.fuel = 2000000
+			else:
+				job = ScriptThread.new()
+			job.actor = actor
+			job.site = site
+			job.callback = entry[2]
+			job.is_sync = is_sync
+			job.is_stepper = is_stepper
+			job.by_site = by_site
+			var idx: int = by_site.get(site, -1)
+			if idx >= 0 and idx < threads.size():
+				var previous: ScriptThread = threads[idx]
+				if previous.actor == actor and previous.site == site:
+					previous.restarted = true
+					if previous != cur:
+						cancel_thread(previous, true)
+					threads[idx] = job
+					if collect:
+						jobs.append(job)
+					continue
+			var new_idx := threads.size()
+			threads.append(job)
+			by_site[site] = new_idx
+			if collect:
 				jobs.append(job)
 		else:
 			entry[0].enqueue_broadcast(message, jobs)
@@ -494,7 +566,7 @@ func create_clone(requester: Node, target_name: String) -> void:
 		copy.scratch_assets = source.scratch_assets
 	add_child(copy)
 	actors.append(copy)
-	executable_actors.insert(executable_actors.find(source),copy)
+	executable_actors.insert(executable_actors.find(source), copy)
 	clone_count += 1
 	copy.initialize()
 	copy.clone_from(source)
@@ -509,7 +581,7 @@ func remove_clone(actor: Node, job) -> void:
 	if job:
 		job.stopped = true
 	stop_others(actor)
-	_thread_index.erase(actor)
+	actor._active_threads.clear()
 	actors.erase(actor)
 	executable_actors.erase(actor)
 	clone_count -= 1
@@ -521,21 +593,27 @@ func remove_clone(actor: Node, job) -> void:
 
 func _sync_layers(changed_actor = null, membership_changed := true) -> void:
 	_layers_dirty = true
+	_layer_idx_dirty = true
 	_reversed_dirty = true
 	if changed_actor == null:
 		_bcast_dirty = true
 		_poll_dirty = true
 		return
 	if not _bcast_dirty and (membership_changed or not _bcast_multi.is_empty()):
-		var keys: Array = changed_actor.get_broadcast_keys()
-		if not keys.is_empty():
-			if membership_changed:
+		if membership_changed:
+			var keys: Array = changed_actor.get_broadcast_keys()
+			if not keys.is_empty():
 				for k in keys:
 					_bcast_dirty_keys[k] = true
-			else:
-				for k in keys:
-					if _bcast_multi.has(k) and not _bcast_dirty_keys.has(k):
-						_bcast_dirty_keys[k] = true
+		else:
+			var sname: String = changed_actor.scratch_name
+			if not _bcast_order_dirty_scripts.has(sname):
+				_bcast_order_dirty_scripts[sname] = true
+				var keys: Array = changed_actor.get_broadcast_keys()
+				if not keys.is_empty():
+					for k in keys:
+						if _bcast_multi.has(k) and not _bcast_dirty_keys.has(k):
+							_bcast_order_dirty_keys[k] = true
 	if not _poll_dirty and (membership_changed or _poll_actors.size() > 1) and changed_actor.has_poll_hats():
 		_poll_dirty = true
 
@@ -562,18 +640,26 @@ func move_layer(actor, front: bool) -> void:
 		if executable_actors[n - 1] == actor:
 			mark_redraw()
 			return
-		var idx := executable_actors.find(actor)
-		if idx >= 0:
-			executable_actors.remove_at(idx)
-		executable_actors.append(actor)
+		if executable_actors[n - 2] == actor:
+			executable_actors[n - 2] = executable_actors[n - 1]
+			executable_actors[n - 1] = actor
+		else:
+			var idx := executable_actors.find(actor)
+			if idx >= 0:
+				executable_actors.remove_at(idx)
+			executable_actors.append(actor)
 	else:
 		if executable_actors[1] == actor:
 			mark_redraw()
 			return
-		var idx := executable_actors.find(actor)
-		if idx >= 0:
-			executable_actors.remove_at(idx)
-		executable_actors.insert(1, actor)
+		if executable_actors[2] == actor:
+			executable_actors[2] = executable_actors[1]
+			executable_actors[1] = actor
+		else:
+			var idx := executable_actors.find(actor)
+			if idx >= 0:
+				executable_actors.remove_at(idx)
+			executable_actors.insert(1, actor)
 	_sync_layers(actor, false)
 	mark_redraw()
 
@@ -582,7 +668,7 @@ func move_layers(actor, count: float) -> void:
 		return
 	var previous := executable_actors.find(actor)
 	executable_actors.erase(actor)
-	executable_actors.insert(clampi(previous+int(count),1,executable_actors.size()),actor)
+	executable_actors.insert(clampi(previous + int(count), 1, executable_actors.size()), actor)
 	_sync_layers(actor, false)
 	mark_redraw()
 
@@ -616,10 +702,7 @@ func switch_backdrop(value: Variant) -> Array:
 	return backdrop_changed(stage.outfits[stage.costume][4])
 
 func is_site_active(actor: Node, site: String) -> bool:
-	var by_site: Variant = _thread_index.get(actor)
-	if by_site == null:
-		return false
-	var idx: int = by_site.get(site, -1)
+	var idx: int = actor._active_threads.get(site, -1)
 	return idx >= 0 and idx < threads.size() and active(threads[idx])
 
 # Shared Scratch answer reporter and ordered ASK queue; UI and deterministic
