@@ -23,7 +23,15 @@ var _has_non_ghost := false
 var _has_warp := false
 var _hue_eff := 0.0
 var _bri_eff := 0.0
+var _nonwarp_params: Array = []
+var _nonwarp_params_dirty := true
 static var _axes := {}
+
+func nonwarp_stamp_params() -> Array:
+	if _nonwarp_params_dirty:
+		_nonwarp_params = [_hue_eff, 0.0, 0.0, 0.0, 0.0, _bri_eff, effects.ghost, Vector2.ZERO]
+		_nonwarp_params_dirty = false
+	return _nonwarp_params
 
 static func _axis(length: int, vertical: bool) -> Texture2D:
 	var key := -length if vertical else length
@@ -122,11 +130,14 @@ func set_effect(actor, effect: String, value: float, relative := false) -> void:
 	_effects_zero = false
 	if effect == "ghost":
 		_ghost_alpha = 1.0 - next_val / 100.0
+		_nonwarp_params_dirty = true
 	elif effect == "color":
 		_hue_eff = next_val
+		_nonwarp_params_dirty = true
 		_has_non_ghost = _has_warp or _hue_eff != 0.0 or _bri_eff != 0.0
 	elif effect == "brightness":
 		_bri_eff = next_val
+		_nonwarp_params_dirty = true
 		_has_non_ghost = _has_warp or _hue_eff != 0.0 or _bri_eff != 0.0
 	else:
 		_has_warp = (
@@ -196,6 +207,7 @@ func clear_effects(actor) -> void:
 		_has_warp = false
 	_effects_zero = true
 	_has_non_ghost = false
+	_nonwarp_params_dirty = true
 	if actor.visible:
 		_material_dirty = false
 		_sync_material(actor, "", false)

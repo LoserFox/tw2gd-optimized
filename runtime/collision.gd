@@ -786,8 +786,8 @@ static func _stage_region_can_match(stage, own: Rect2, pen, target_rgbs: Array[V
 				return true
 	return false
 
-static func _merge_occl_rect(occl_rects: Array, sx0: float, sy0: float, sx1: float, sy1: float, own_x0: float, own_y0: float, own_x1: float, own_y1: float) -> void:
-	var merged := false
+static func _merge_occl_rect(occl_rects: Array, sx0: float, sy0: float, sx1: float, sy1: float, own_x0: float, own_y0: float, own_x1: float, own_y1: float) -> Array:
+	var target_r: Array = []
 	for r in occl_rects:
 		# Vertical stack of horizontal opaque strips (e.g. battle-box fill).
 		if maxf(r[0], sx0) <= own_x0 - 2.0 and minf(r[2], sx1) >= own_x1 + 2.0:
@@ -796,7 +796,7 @@ static func _merge_occl_rect(occl_rects: Array, sx0: float, sy0: float, sx1: flo
 				r[2] = minf(r[2], sx1)
 				r[1] = minf(r[1], sy0)
 				r[3] = maxf(r[3], sy1)
-				merged = true
+				target_r = r
 				break
 		# Horizontal stack of vertical opaque strips.
 		if maxf(r[1], sy0) <= own_y0 - 2.0 and minf(r[3], sy1) >= own_y1 + 2.0:
@@ -805,11 +805,12 @@ static func _merge_occl_rect(occl_rects: Array, sx0: float, sy0: float, sx1: flo
 				r[3] = minf(r[3], sy1)
 				r[0] = minf(r[0], sx0)
 				r[2] = maxf(r[2], sx1)
-				merged = true
+				target_r = r
 				break
-	if not merged:
-		occl_rects.append([sx0, sy0, sx1, sy1])
-		return
+	if target_r.is_empty():
+		target_r = [sx0, sy0, sx1, sy1]
+		occl_rects.append(target_r)
+		return target_r
 	# Collapse any newly overlapping pair in occl_rects.
 	var changed := true
 	while changed and occl_rects.size() > 1:
@@ -822,16 +823,19 @@ static func _merge_occl_rect(occl_rects: Array, sx0: float, sy0: float, sx1: flo
 					a[0] = maxf(a[0], b[0]); a[2] = minf(a[2], b[2])
 					a[1] = minf(a[1], b[1]); a[3] = maxf(a[3], b[3])
 					occl_rects.remove_at(j)
+					target_r = a
 					changed = true
 					break
 				if maxf(a[1], b[1]) <= own_y0 - 2.0 and minf(a[3], b[3]) >= own_y1 + 2.0 and b[0] <= a[2] - 0.5 and b[2] >= a[0] + 0.5:
 					a[1] = maxf(a[1], b[1]); a[3] = minf(a[3], b[3])
 					a[0] = minf(a[0], b[0]); a[2] = maxf(a[2], b[2])
 					occl_rects.remove_at(j)
+					target_r = a
 					changed = true
 					break
 			if changed:
 				break
+	return target_r
 
 static func _apply_stamp_color_eff(r: int, g: int, b: int, col_eff: float, bri_eff: float) -> Vector3i:
 	var rr := r
@@ -889,8 +893,10 @@ static func _slab_clip(blo: float, bhi: float, flo: float, fhi: float, tlo: floa
 static func _segment_intersects_any_target(
 	br_lo: int, br_hi: int, bg_lo: int, bg_hi: int, bb_lo: int, bb_hi: int,
 	fr_lo: int, fr_hi: int, fg_lo: int, fg_hi: int, fb_lo: int, fb_hi: int,
-	remaining_keys: Dictionary, target_rgbs: Array[Vector3i], target_keys_list: Array[int]
+	remaining_keys: Dictionary, target_rgbs: Array[Vector3i], target_keys_list: Array[int],
+	t_hi: float = 1.0
 ) -> bool:
+	var init_t := Vector2(0.0, t_hi)
 	for i in target_keys_list.size():
 		if not remaining_keys.has(target_keys_list[i]):
 			continue
@@ -898,7 +904,7 @@ static func _segment_intersects_any_target(
 		var tr := float(tc.x & 248)
 		var tg := float(tc.y & 248)
 		var tb := float(tc.z & 240)
-		var t := _slab_clip(float(br_lo - 2), float(br_hi + 2), float(fr_lo - 2), float(fr_hi + 2), tr, tr + 7.0, Vector2(0.0, 1.0))
+		var t := _slab_clip(float(br_lo - 2), float(br_hi + 2), float(fr_lo - 2), float(fr_hi + 2), tr, tr + 7.0, init_t)
 		if t.x > t.y:
 			continue
 		t = _slab_clip(float(bg_lo - 2), float(bg_hi + 2), float(fg_lo - 2), float(fg_hi + 2), tg, tg + 7.0, t)
@@ -1043,17 +1049,33 @@ static func _analytic_eval_stamp(
 		var min_r := 255; var max_r := 0
 		var min_g := 255; var max_g := 0
 		var min_b := 255; var max_b := 0
+		var max_tex_a := 0
 		if single_color:
 			min_r = sc_r; max_r = sc_r
 			min_g = sc_g; max_g = sc_g
 			min_b = sc_b; max_b = sc_b
+			if all_op:
+				max_tex_a = 255
+			else:
+				for iy in range(cy0, cy1 + 1):
+					var row_off_a := iy * w
+					for ix in range(cx0, cx1 + 1):
+						var aa := data[(row_off_a + ix) * 4 + 3]
+						if aa > max_tex_a:
+							max_tex_a = aa
+							if max_tex_a == 255:
+								break
+					if max_tex_a == 255:
+						break
 		else:
 			for iy in range(cy0, cy1 + 1):
 				var row_off := iy * w
 				for ix in range(cx0, cx1 + 1):
 					var bi := (row_off + ix) * 4
-					if data[bi + 3] == 0:
+					var aa := data[bi + 3]
+					if aa == 0:
 						continue
+					if aa > max_tex_a: max_tex_a = aa
 					var r := data[bi]
 					var g := data[bi + 1]
 					var b := data[bi + 2]
@@ -1111,8 +1133,9 @@ static func _analytic_eval_stamp(
 			g_lo = maxi(0, eg_lo - 2); g_hi = mini(255, eg_hi + 2)
 			b_lo = maxi(0, eb_lo - 2); b_hi = mini(255, eb_hi + 2)
 		if not all_op or not is_opaque_ghost:
-			# Semi-transparent pixel: record count & conservative RGB hull and defer resolution
-			# until an opaque occluder behind it either proves impossibility or triggers fallback.
+			# Semi-transparent pixel: record count, conservative RGB hull, and max effective alpha
+			# and defer resolution until an opaque occluder behind it either proves impossibility or triggers fallback.
+			var eff_a: int = mini(255, ceili(float(max_tex_a) * ghost_alpha) + 5)
 			if semi_state.is_empty():
 				var hs := PackedByteArray(); hs.resize(pt_count)
 				var smin_r := PackedByteArray(); smin_r.resize(pt_count)
@@ -1121,13 +1144,15 @@ static func _analytic_eval_stamp(
 				var smax_g := PackedByteArray(); smax_g.resize(pt_count)
 				var smin_b := PackedByteArray(); smin_b.resize(pt_count)
 				var smax_b := PackedByteArray(); smax_b.resize(pt_count)
-				semi_state.append_array([hs, smin_r, smax_r, smin_g, smax_g, smin_b, smax_b])
+				var smax_a := PackedByteArray(); smax_a.resize(pt_count)
+				semi_state.append_array([hs, smin_r, smax_r, smin_g, smax_g, smin_b, smax_b, smax_a])
 			var hs: PackedByteArray = semi_state[0]
 			if hs[p] == 0:
 				hs[p] = 1
 				semi_state[1][p] = r_lo; semi_state[2][p] = r_hi
 				semi_state[3][p] = g_lo; semi_state[4][p] = g_hi
 				semi_state[5][p] = b_lo; semi_state[6][p] = b_hi
+				semi_state[7][p] = eff_a
 			else:
 				if hs[p] < 255: hs[p] += 1
 				if r_lo < semi_state[1][p]: semi_state[1][p] = r_lo
@@ -1136,6 +1161,7 @@ static func _analytic_eval_stamp(
 				if g_hi > semi_state[4][p]: semi_state[4][p] = g_hi
 				if b_lo < semi_state[5][p]: semi_state[5][p] = b_lo
 				if b_hi > semi_state[6][p]: semi_state[6][p] = b_hi
+				if eff_a > semi_state[7][p]: semi_state[7][p] = eff_a
 			uncertain_occl[p] = 1
 			continue
 		# Opaque stamp pixel covering p. If semi-transparent stamps sit in front of p,
@@ -1147,7 +1173,7 @@ static func _analytic_eval_stamp(
 				may_hit = _segment_intersects_any_target(
 					r_lo, r_hi, g_lo, g_hi, b_lo, b_hi,
 					semi_state[1][p], semi_state[2][p], semi_state[3][p], semi_state[4][p], semi_state[5][p], semi_state[6][p],
-					remaining_keys, target_rgbs, target_keys_list
+					remaining_keys, target_rgbs, target_keys_list, float(semi_state[7][p]) / 255.0
 				)
 			else:
 				may_hit = _box_intersects_any_target(
@@ -1191,7 +1217,7 @@ static func _semi_can_occlude_pixel(p: int, bg_r: int, bg_g: int, bg_b: int, sem
 		return not _segment_intersects_any_target(
 			bg_r, bg_r, bg_g, bg_g, bg_b, bg_b,
 			semi_state[1][p], semi_state[2][p], semi_state[3][p], semi_state[4][p], semi_state[5][p], semi_state[6][p],
-			remaining_keys, target_rgbs, target_keys_list
+			remaining_keys, target_rgbs, target_keys_list, float(semi_state[7][p]) / 255.0
 		)
 	var cr_lo := maxi(0, mini(semi_state[1][p], bg_r) - 2)
 	var cr_hi := mini(255, maxi(semi_state[2][p], bg_r) + 2)
@@ -1243,14 +1269,30 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 	var results: Array[bool] = []
 	results.resize(targets.size())
 	results.fill(false)
-	# Collect the actor's opaque pixel centers inside `own` directly from cached RGBA8 bytes (with exact-pose cache).
+	# Collect the actor's opaque pixel centers inside `own` directly from cached RGBA8 bytes (with translation-aware cache).
 	var actor_pts: Array[Vector2] = []
 	var act_tex_id: int = actor.texture.get_instance_id() if actor.texture != null else 0
-	var pts_cache_key := [act_tex_id, actor.scratch_x, actor.scratch_y, actor.heading, actor.size_percent, actor.style, own]
+	var ax_i := floori(actor.scratch_x)
+	var ay_i := floori(actor.scratch_y)
+	var ax_f: float = actor.scratch_x - float(ax_i)
+	var ay_f: float = actor.scratch_y - float(ay_i)
+	var shape_key := [act_tex_id, actor.heading, actor.size_percent, actor.style, ax_f, ay_f, own.size]
 	var act_id: int = actor.get_instance_id()
 	var cached_entry: Variant = _actor_pts_cache.get(act_id)
-	if cached_entry != null and cached_entry[0] == pts_cache_key:
-		actor_pts = cached_entry[1]
+	if cached_entry != null and cached_entry[0] == shape_key:
+		var dx := ax_i - int(cached_entry[1])
+		var dy := ay_i - int(cached_entry[2])
+		if dx == int(cached_entry[4]) and dy == int(cached_entry[5]):
+			actor_pts = cached_entry[6]
+		else:
+			var base_pts: Array[Vector2] = cached_entry[3]
+			var shift := Vector2(float(dx), float(-dy))
+			actor_pts.resize(base_pts.size())
+			for bp_i in base_pts.size():
+				actor_pts[bp_i] = base_pts[bp_i] + shift
+			cached_entry[4] = dx
+			cached_entry[5] = dy
+			cached_entry[6] = actor_pts
 	else:
 		var act_sum := _tex_color_summary(actor.texture)
 		var act_inv := make_inverse(matrix(actor))
@@ -1296,7 +1338,7 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 						actor_pts.append(Vector2(x + 0.5, y + 0.5))
 		if _actor_pts_cache.size() > 64:
 			_actor_pts_cache.clear()
-		_actor_pts_cache[act_id] = [pts_cache_key, actor_pts]
+		_actor_pts_cache[act_id] = [shape_key, ax_i, ay_i, actor_pts, 0, 0, actor_pts]
 	if actor_pts.is_empty():
 		clock.analytic_hits += 1
 		return results
@@ -1460,13 +1502,12 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 						var sx1 := maxf(p0.x, p1.x) + op_radius
 						var sy0 := minf(p0.y, p1.y) - op_radius
 						var sy1 := maxf(p0.y, p1.y) + op_radius
-						_merge_occl_rect(occl_rects, sx0, sy0, sx1, sy1, own_x0, own_y0, own_x1, own_y1)
-						var full_cover := false
-						for r in occl_rects:
-							if own_x0 >= r[0] + margin and own_x1 <= r[2] - margin and own_y0 >= r[1] + margin and own_y1 <= r[3] - margin:
-								full_cover = true
-								break
-						if full_cover:
+						var mr: Array = _merge_occl_rect(occl_rects, sx0, sy0, sx1, sy1, own_x0, own_y0, own_x1, own_y1)
+						var mx0: float = float(mr[0]) + margin
+						var my0: float = float(mr[1]) + margin
+						var mx1: float = float(mr[2]) - margin
+						var my1: float = float(mr[3]) - margin
+						if own_x0 >= mx0 and own_x1 <= mx1 and own_y0 >= my0 and own_y1 <= my1:
 							if semi_state.is_empty():
 								uncovered_count = 0
 								break
@@ -1479,22 +1520,21 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 								covered[p] = 1
 								uncovered_count -= 1
 							break
+						var ex0 := sx0 - margin
+						var ey0 := sy0 - margin
+						var ex1 := sx1 + margin
+						var ey1 := sy1 + margin
 						for p in pt_count:
 							if covered[p] != 0:
 								continue
 							var pt := actor_pts[p]
-							var inside_merged := false
-							for r in occl_rects:
-								if pt.x >= r[0] + margin and pt.x <= r[2] - margin and pt.y >= r[1] + margin and pt.y <= r[3] - margin:
-									inside_merged = true
-									break
-							if inside_merged:
+							if pt.x >= mx0 and pt.x <= mx1 and pt.y >= my0 and pt.y <= my1:
 								if not _semi_can_occlude_pixel(p, sr8, sg8, sb8, semi_state, remaining_keys, target_rgbs, target_keys_list):
 									_record_analytic_fallback(clock, "translucent_stamp")
 									return null
 								covered[p] = 1
 								uncovered_count -= 1
-							else:
+							elif pt.x >= ex0 and pt.x <= ex1 and pt.y >= ey0 and pt.y <= ey1:
 								var sd := _stroke_signed_distance(p0, p1, op_radius, true, false, pt, use_capsule)
 								if sd < -margin:
 									if not _semi_can_occlude_pixel(p, sr8, sg8, sb8, semi_state, remaining_keys, target_rgbs, target_keys_list):
@@ -1560,8 +1600,9 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	results.fill(false)
 	if targets.is_empty():
 		return results
-	if actor.clock.get("_layers_dirty") == true:
-		actor.clock.flush_layers()
+	var clock = actor.clock
+	if clock.get("_layers_dirty") == true:
+		clock.flush_layers()
 	prepare_actor(actor)
 	var mask := rgb(mask_value)
 	var has_mask := not is_same(mask_value, null)
@@ -1569,14 +1610,14 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	if not own.has_area():
 		return results
 	var candidates:= []
-	var hw_st: float = actor.clock.stage_width * 0.5
-	var hh_st: float = actor.clock.stage_height * 0.5
+	var hw_st: float = clock.stage_width * 0.5
+	var hh_st: float = clock.stage_height * 0.5
 	var own_x0 := own.position.x
 	var own_y0 := own.position.y
 	var own_x1 := own.end.x
 	var own_y1 := own.end.y
 	var stage_ref = actor.stage
-	for other in actor.clock.actors:
+	for other in clock.actors:
 		if other == actor or not other.visible:
 			continue
 		var osp = other.sprite
@@ -1584,7 +1625,8 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 			if osp._ghost_alpha <= 0.0:
 				continue
 			if other != stage_ref and not osp._has_warp:
-				var other_r: float = other.costume_max_radius() * absf(other.size_percent) * 0.01 + 3.0
+				var max_r: float = other._cached_max_r if other._cached_max_r_costume == other.costume else other.costume_max_radius()
+				var other_r: float = max_r * absf(other.size_percent) * 0.01 + 3.0
 				var ox: float = hw_st + other.scratch_x
 				var oy: float = hh_st - other.scratch_y
 				if ox + other_r < own_x0 or ox - other_r > own_x1 or oy + other_r < own_y0 or oy - other_r > own_y1:
@@ -1593,7 +1635,8 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 			if other.effects.ghost >= 100.0:
 				continue
 			if other != stage_ref:
-				var other_r: float = other.costume_max_radius() * absf(other.size_percent) * 0.01 + 3.0
+				var max_r2: float = other._cached_max_r if other._cached_max_r_costume == other.costume else other.costume_max_radius()
+				var other_r: float = max_r2 * absf(other.size_percent) * 0.01 + 3.0
 				var ox: float = hw_st + other.scratch_x
 				var oy: float = hh_st - other.scratch_y
 				if ox + other_r < own_x0 or ox - other_r > own_x1 or oy + other_r < own_y0 or oy - other_r > own_y1:
@@ -1603,13 +1646,13 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 			candidates.append(other)
 	if candidates.size() > 1:
 		candidates.sort_custom(func(a,b): return a.z_index>b.z_index)
-	var pen = actor.clock.pen
+	var pen = clock.pen
 	var has_pen_ink: bool = pen != null and pen.has_ink
 	var use_windowed_gpu: bool = pen != null and not pen.headless and pen.surface != null
 	if has_pen_ink:
 		var stage_index := candidates.find(stage_ref)
 		candidates.insert(stage_index if stage_index >= 0 else candidates.size(), null)
-	if actor.clock.get("analytic_collision") == true:
+	if clock.get("analytic_collision") == true:
 		var analytic = _touching_colors_analytic(actor, targets, has_mask, own, candidates, pen, has_pen_ink)
 		if analytic != null:
 			return analytic

@@ -234,12 +234,21 @@ var _size_cache_costume := -1
 var _size_cache_input := NAN
 var _size_cache_output := NAN
 var _size_cache_fencing := false
+var _ref_valid := false
+var _ref_x := NAN
+var _ref_y := NAN
+var _ref_heading := NAN
+var _ref_size := NAN
+var _ref_style := ""
+var _ref_costume := -1
 var outfits: Array = []:
 	set(value):
 		outfits = value
 		_costume_indices.clear()
 		_stamp_meta.clear()
 		_size_cache_costume = -1
+		_cached_max_r_costume = -1
+		_ref_valid = false
 		if sprite:
 			sprite.invalidate_cache()
 
@@ -312,22 +321,49 @@ func setup(x: float, y: float, direction: float, percent: float, mode: String, s
 func refresh() -> void:
 	if clock == null:
 		return
-	position = Vector2(clock.stage_width / 2.0 + scratch_x, clock.stage_height / 2.0 - scratch_y)
+	if _ref_valid and scratch_x == _ref_x and scratch_y == _ref_y and heading == _ref_heading and size_percent == _ref_size and costume == _ref_costume and style == _ref_style and (sprite == null or (not sprite._material_dirty and sprite.texture != null)) and speech_comp == null:
+		return
+	if not _ref_valid or scratch_x != _ref_x or scratch_y != _ref_y:
+		position = Vector2(clock.stage_width * 0.5 + scratch_x, clock.stage_height * 0.5 - scratch_y)
+		_ref_x = scratch_x
+		_ref_y = scratch_y
 	if speech_comp:
 		speech_comp.sync_position(position)
-	rotation_degrees = heading - 90.0 if style == "all around" else 0.0
+	var rot_changed := not _ref_valid or heading != _ref_heading or style != _ref_style
+	if rot_changed:
+		rotation_degrees = heading - 90.0 if style == "all around" else 0.0
 	if sprite == null:
+		_ref_heading = heading
+		_ref_style = style
+		_ref_size = size_percent
+		_ref_costume = costume
+		_ref_valid = true
 		return
-	sprite.flip_h = style == "left-right" and heading < 0
+	if rot_changed:
+		var want_flip: bool = style == "left-right" and heading < 0.0
+		if sprite.flip_h != want_flip:
+			sprite.flip_h = want_flip
+		_ref_heading = heading
+		_ref_style = style
 	if outfits.is_empty():
+		_ref_size = size_percent
+		_ref_costume = costume
+		_ref_valid = true
 		return
 	var outfit: Array = outfits[costume]
-	sprite.apply_costume(self, outfit, costume)
-	if visible and sprite._material_dirty:
-		sprite.flush_material(self)
+	var cos_changed := not _ref_valid or costume != _ref_costume or rot_changed or sprite._material_dirty or sprite.texture == null
+	if cos_changed:
+		sprite.apply_costume(self, outfit, costume)
+		if visible and sprite._material_dirty:
+			sprite.flush_material(self)
 	if sprite.texture == null:
+		_ref_valid = false
 		return
-	scale = Vector2.ONE * size_percent / (100.0 * outfit[3])
+	if not _ref_valid or size_percent != _ref_size or costume != _ref_costume:
+		scale = Vector2.ONE * (size_percent / (100.0 * float(outfit[3])))
+		_ref_size = size_percent
+	_ref_costume = costume
+	_ref_valid = true
 
 func move_steps(distance: float) -> void:
 	var radians := deg_to_rad(90.0 - heading)
@@ -530,6 +566,7 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 			if not visible:
 				sprite.effects["brightness"] = clamped
 				sprite._bri_eff = clamped
+				sprite._nonwarp_params_dirty = true
 				sprite._effects_zero = false
 				sprite._has_non_ghost = sprite._has_warp or sprite._hue_eff != 0.0 or clamped != 0.0
 				sprite._material_dirty = true
@@ -540,6 +577,7 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 			if not visible:
 				sprite.effects["color"] = value
 				sprite._hue_eff = value
+				sprite._nonwarp_params_dirty = true
 				sprite._effects_zero = false
 				sprite._has_non_ghost = sprite._has_warp or value != 0.0 or sprite._bri_eff != 0.0
 				sprite._material_dirty = true
@@ -551,6 +589,7 @@ func set_effect(effect: String, value: float, relative := false) -> void:
 			if not visible:
 				sprite.effects["ghost"] = clamped
 				sprite._ghost_alpha = 1.0 - clamped / 100.0
+				sprite._nonwarp_params_dirty = true
 				sprite._effects_zero = false
 				sprite._material_dirty = true
 				return
@@ -574,6 +613,7 @@ func clear_effects() -> void:
 			sprite._ghost_alpha = 1.0
 		sprite._effects_zero = true
 		sprite._has_non_ghost = false
+		sprite._nonwarp_params_dirty = true
 		sprite._material_dirty = true
 		return
 	sprite.clear_effects(self)
@@ -680,8 +720,11 @@ func pen_stamp() -> void:
 			off = Vector2(-off.x, off.y)
 		var shader_params: Array
 		if sprite._has_non_ghost:
-			var eff: Dictionary = sprite.effects
-			shader_params = [sprite._hue_eff, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, sprite._bri_eff, eff.ghost, meta[1] * float(meta[3])]
+			if not sprite._has_warp:
+				shader_params = sprite.nonwarp_stamp_params()
+			else:
+				var eff: Dictionary = sprite.effects
+				shader_params = [sprite._hue_eff, eff.fisheye, eff.whirl, eff.pixelate, eff.mosaic, sprite._bri_eff, eff.ghost, meta[1] * float(meta[3])]
 		else:
 			shader_params = _EMPTY_PARAMS
 		var aabb_r: float = float(meta[4]) * absf(sc) + 2.0
@@ -716,8 +759,28 @@ func pen_draw_segment(x0: float, y0: float, x1: float, y1: float) -> void:
 		return
 	scratch_x = x1
 	scratch_y = y1
-	if pen_comp:
-		pen_comp.pen_is_down = false
+	var pc := pen_comp
+	if pc != null:
+		pc.pen_is_down = false
+		var pen = clock.pen
+		if pen != null and not pen.headless and pen.cpu_ink == null and not pen.trace_enabled and pc.pen_ink.a >= 1.0:
+			var diam: float = pc.pen_diameter
+			var ink: Color = pc.pen_ink
+			var off := 0.5 if diam == 1.0 or diam == 3.0 else 0.0
+			var ox: float = pen.stage_width * 0.5 + off
+			var oy: float = pen.stage_height * 0.5 - off
+			var p0 := Vector2(x0 + ox, oy - y0)
+			var p1 := Vector2(x1 + ox, oy - y1)
+			pen.has_ink = true
+			pen.gpu_dirty = true
+			pen.pen_rev += 1
+			if not pen.patch_cache_key.is_empty():
+				pen.patch_cache_key.clear()
+			if x0 != x1 and y0 != y1:
+				pen.pending.append([0, p0, p0, diam, ink])
+			pen.pending.append([0, p0, p1, diam, ink])
+			clock.redraw_requested = true
+			return
 	_ensure_pen().draw_segment(self, Vector2(x0, y0), Vector2(x1, y1))
 
 func pen_draw_segment_from_current(x1: float, y1: float) -> void:
@@ -928,6 +991,7 @@ func copy_actor_state(other) -> void:
 	_bind_components()
 	_ensure_sprite()
 	_setup_complete = false
+	_ref_valid = false
 	sprite.invalidate_cache()
 	if pen_comp:
 		pen_comp.pen_is_down = false

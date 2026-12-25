@@ -288,7 +288,8 @@ func _alloc_param_slot(hue_shift: float, brightness: float, ghost_alpha: float) 
 func _invalidate_gpu_cache() -> void:
 	gpu_dirty = true
 	pen_rev += 1
-	patch_cache_key.clear()
+	if not patch_cache_key.is_empty():
+		patch_cache_key.clear()
 
 func _acquire_item(draw_order: int) -> RID:
 	var ci: RID = item_pool.pop_back() if not item_pool.is_empty() else RenderingServer.canvas_item_create()
@@ -460,7 +461,9 @@ func _batch_ensure(add_v: int, add_i: int) -> void:
 func _batch_stroke(start: Vector2, finish: Vector2, diameter: float, ink: Color) -> void:
 	var radius := diameter * 0.5
 	var base := _b_vlen
-	if start.is_equal_approx(finish):
+	var dx := finish.x - start.x
+	var dy := finish.y - start.y
+	if absf(dx) < 1e-5 and absf(dy) < 1e-5:
 		var use8 := diameter <= 4.0
 		var segs := DOT8_SEGMENTS if use8 else DOT_SEGMENTS
 		var c_tab := _dot8_cos if use8 else _dot_cos
@@ -469,8 +472,10 @@ func _batch_stroke(start: Vector2, finish: Vector2, diameter: float, ink: Color)
 		var add_i := tri_count * 3
 		if base + segs > b_pts.size() or _b_ilen + add_i > b_idxs.size():
 			_batch_ensure(segs, add_i)
+		var sx := start.x
+		var sy := start.y
 		for i in segs:
-			b_pts[base + i] = start + Vector2(c_tab[i] * radius, s_tab[i] * radius)
+			b_pts[base + i] = Vector2(sx + c_tab[i] * radius, sy + s_tab[i] * radius)
 			b_uvs[base + i] = STROKE_UV
 			b_cols[base + i] = ink
 		var i_base := _b_ilen
@@ -487,8 +492,8 @@ func _batch_stroke(start: Vector2, finish: Vector2, diameter: float, ink: Color)
 	var p2: Vector2
 	var p3: Vector2
 	if start.y == finish.y:
-		var x_lo := minf(start.x, finish.x) - radius
-		var x_hi := maxf(start.x, finish.x) + radius
+		var x_lo := (start.x if start.x < finish.x else finish.x) - radius
+		var x_hi := (finish.x if start.x < finish.x else start.x) + radius
 		var y_lo := start.y - radius
 		var y_hi := start.y + radius
 		p0 = Vector2(x_lo, y_lo); p1 = Vector2(x_hi, y_lo)
@@ -496,16 +501,18 @@ func _batch_stroke(start: Vector2, finish: Vector2, diameter: float, ink: Color)
 	elif start.x == finish.x:
 		var x_lo := start.x - radius
 		var x_hi := start.x + radius
-		var y_lo := minf(start.y, finish.y) - radius
-		var y_hi := maxf(start.y, finish.y) + radius
+		var y_lo := (start.y if start.y < finish.y else finish.y) - radius
+		var y_hi := (finish.y if start.y < finish.y else start.y) + radius
 		p0 = Vector2(x_lo, y_lo); p1 = Vector2(x_hi, y_lo)
 		p2 = Vector2(x_hi, y_hi); p3 = Vector2(x_lo, y_hi)
 	else:
-		var delta := finish - start
-		var inv_len := radius / delta.length()
-		var nrm := Vector2(-delta.y * inv_len, delta.x * inv_len)
-		p0 = start + nrm; p1 = finish + nrm
-		p2 = finish - nrm; p3 = start - nrm
+		var inv_len := radius / sqrt(dx * dx + dy * dy)
+		var nx := -dy * inv_len
+		var ny := dx * inv_len
+		p0 = Vector2(start.x + nx, start.y + ny)
+		p1 = Vector2(finish.x + nx, finish.y + ny)
+		p2 = Vector2(finish.x - nx, finish.y - ny)
+		p3 = Vector2(start.x - nx, start.y - ny)
 	if base + 4 > b_pts.size() or _b_ilen + 6 > b_idxs.size():
 		_batch_ensure(4, 6)
 	b_pts[base] = p0; b_pts[base + 1] = p1

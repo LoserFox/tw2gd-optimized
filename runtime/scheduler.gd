@@ -29,6 +29,7 @@ var _bcast_by_msg: Dictionary = {}
 var _poll_dirty := true
 var _poll_actors: Array = []
 var _scene_cache: Dictionary = {}
+var _thread_pool: Array[ScriptThread] = []
 var current_thread: ScriptThread
 var redraw_requested := false
 var clone_count := 0
@@ -74,6 +75,25 @@ func mark_redraw(force := false) -> void:
 	if force or renderer_semantics:
 		redraw_requested = true
 
+func _acquire_thread(actor: Node, site: String, callback: Callable, is_sync: bool, is_stepper: bool) -> ScriptThread:
+	var job: ScriptThread
+	if (is_sync or is_stepper) and not _thread_pool.is_empty():
+		job = _thread_pool.pop_back()
+		job.state = 0
+		job.stopped = false
+		job.restarted = false
+		job.pc = 0
+		job.deadline = 0
+		job.fuel = 2000000
+	else:
+		job = ScriptThread.new()
+	job.actor = actor
+	job.site = site
+	job.callback = callback
+	job.is_sync = is_sync
+	job.is_stepper = is_stepper
+	return job
+
 func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sync := false, is_stepper := false):
 	var by_site: Variant = _thread_index.get(actor)
 	if by_site != null:
@@ -85,23 +105,13 @@ func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sy
 					if previous.state != 5:
 						return null
 				else:
-					var job := ScriptThread.new()
-					job.actor = actor
-					job.site = site
-					job.callback = callback
-					job.is_sync = is_sync
-					job.is_stepper = is_stepper
+					var job := _acquire_thread(actor, site, callback, is_sync, is_stepper)
 					previous.restarted = true
 					if previous != current_thread:
 						cancel_thread(previous)
 					threads[idx] = job
 					return job
-	var job := ScriptThread.new()
-	job.actor = actor
-	job.site = site
-	job.callback = callback
-	job.is_sync = is_sync
-	job.is_stepper = is_stepper
+	var job := _acquire_thread(actor, site, callback, is_sync, is_stepper)
 	var new_idx := threads.size()
 	threads.append(job)
 	if by_site == null:
@@ -211,7 +221,34 @@ func run_frame() -> void:
 		var i := 0
 		while i < sweep.size():
 			var job: ScriptThread = sweep[i]
-			stepped = _step(job) or stepped
+			if job != null and job.state != 5 and not job.restarted and not job.stopped:
+				var old_state := job.state
+				if old_state == 0 or old_state == 2:
+					current_thread = job
+					job.state = 1
+					job.fuel = 2000000
+					if job.is_stepper:
+						if job.callback.call(job):
+							if job.state == 1 and not job.restarted and not job.stopped:
+								job.state = 2
+						else:
+							job.state = 5
+							if not job.waiting.is_empty():
+								job.waiting.clear()
+					elif old_state == 0:
+						if job.is_sync:
+							job.callback.call(job)
+							job.state = 5
+							if not job.waiting.is_empty():
+								job.waiting.clear()
+						else:
+							_run_thread(job)
+					else:
+						job.wake.emit()
+					current_thread = null
+					stepped = true
+				elif (old_state == 3 and frame >= job.deadline) or (old_state == 4 and _joined(job)):
+					stepped = _step(job) or stepped
 			i += 1
 		# stop-all replaces the VM thread array. The old iteration still
 		# finishes this sweep, and may enqueue new threads in the replacement.
@@ -231,9 +268,17 @@ func run_frame() -> void:
 						by_site[job.site] = write
 				write += 1
 			else:
-				var by_site: Variant = _thread_index.get(job.actor)
-				if by_site != null and by_site.get(job.site, -1) == read_idx:
-					by_site.erase(job.site)
+				if job != null:
+					var by_site: Variant = _thread_index.get(job.actor)
+					if by_site != null and by_site.get(job.site, -1) == read_idx:
+						by_site.erase(job.site)
+					threads[read_idx] = null
+					if (job.is_sync or job.is_stepper) and _thread_pool.size() < 64 and job.get_reference_count() == 1:
+						job.actor = null
+						job.callback = Callable()
+						if not job.waiting.is_empty():
+							job.waiting.clear()
+						_thread_pool.append(job)
 		if write != n_threads:
 			threads.resize(write)
 		rounds += 1
