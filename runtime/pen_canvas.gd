@@ -771,6 +771,10 @@ func _emit_standalone_stamp(cmd: Array, draw_order: int) -> int:
 	RenderingServer.canvas_item_add_texture_rect(sci, rect, tex.get_rid(), false, color)
 	return draw_order + 1
 
+static var _EMPTY_INTS := PackedInt32Array()
+static var _EMPTY_FLOATS := PackedFloat32Array()
+var _dot_col_buf := PackedColorArray([Color.WHITE])
+
 func _build_draw_list() -> void:
 	_release_active_items()
 	if pending.is_empty():
@@ -790,8 +794,8 @@ func _build_draw_list() -> void:
 	var xf_is_identity := true
 	var atlas_rid: RID = atlas_texture.get_rid()
 	var mat_rid: RID = param_material.get_rid()
-	var empty_ints := PackedInt32Array()
-	var empty_floats := PackedFloat32Array()
+	var last_tex: Texture2D = null
+	var last_entry: Variant = null
 	for cmd in pending:
 		var kind: int = cmd[0]
 		if kind == 0:
@@ -810,10 +814,11 @@ func _build_draw_list() -> void:
 			if absf(dx) < 1e-5 and absf(dy) < 1e-5:
 				RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D(Vector2(radius, 0.0), Vector2(0.0, radius), start))
 				xf_is_identity = false
+				_dot_col_buf[0] = ink
 				if diameter <= 4.0:
-					RenderingServer.canvas_item_add_triangle_array(batch_ci, _dot8_idxs, _dot8_pts, PackedColorArray([ink]), _dot8_uvs, empty_ints, empty_floats, atlas_rid)
+					RenderingServer.canvas_item_add_triangle_array(batch_ci, _dot8_idxs, _dot8_pts, _dot_col_buf, _dot8_uvs, _EMPTY_INTS, _EMPTY_FLOATS, atlas_rid)
 				else:
-					RenderingServer.canvas_item_add_triangle_array(batch_ci, _dot_idxs, _dot_pts, PackedColorArray([ink]), _dot_uvs, empty_ints, empty_floats, atlas_rid)
+					RenderingServer.canvas_item_add_triangle_array(batch_ci, _dot_idxs, _dot_pts, _dot_col_buf, _dot_uvs, _EMPTY_INTS, _EMPTY_FLOATS, atlas_rid)
 			elif start.y == finish.y:
 				if not xf_is_identity:
 					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
@@ -850,7 +855,7 @@ func _build_draw_list() -> void:
 			var dot_pts := _dot8_pts if use8 else _dot_pts
 			var dot_uvs := _dot8_uvs if use8 else _dot_uvs
 			var dot_idxs := _dot8_idxs if use8 else _dot_idxs
-			var dot_col: PackedColorArray
+			_dot_col_buf[0] = ink
 			var i := 0
 			while i + 1 < n:
 				var start := segs[i]
@@ -859,11 +864,9 @@ func _build_draw_list() -> void:
 				var dx := finish.x - start.x
 				var dy := finish.y - start.y
 				if absf(dx) < 1e-5 and absf(dy) < 1e-5:
-					if dot_col.is_empty():
-						dot_col = PackedColorArray([ink])
 					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D(Vector2(radius, 0.0), Vector2(0.0, radius), start))
 					xf_is_identity = false
-					RenderingServer.canvas_item_add_triangle_array(batch_ci, dot_idxs, dot_pts, dot_col, dot_uvs, empty_ints, empty_floats, atlas_rid)
+					RenderingServer.canvas_item_add_triangle_array(batch_ci, dot_idxs, dot_pts, _dot_col_buf, dot_uvs, _EMPTY_INTS, _EMPTY_FLOATS, atlas_rid)
 				elif start.y == finish.y:
 					if not xf_is_identity:
 						RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
@@ -892,7 +895,14 @@ func _build_draw_list() -> void:
 				batch_ci = RID()
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
 				continue
-			var entry = _atlas_lookup(cmd[1])
+			var tex: Texture2D = cmd[1]
+			var entry: Variant
+			if tex == last_tex:
+				entry = last_entry
+			else:
+				entry = _atlas_lookup(tex)
+				last_tex = tex
+				last_entry = entry
 			if entry == null:
 				batch_ci = RID()
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
@@ -903,7 +913,11 @@ func _build_draw_list() -> void:
 			else:
 				var hue_shift: float = params[0] if not params.is_empty() else 0.0
 				var brightness: float = params[5] if not params.is_empty() else 0.0
-				slot = _alloc_param_slot(hue_shift, brightness, cmd[7])
+				var alpha: float = cmd[7]
+				if hue_shift == _last_p_hue and brightness == _last_p_bri and alpha == _last_p_alpha:
+					slot = _last_p_slot
+				else:
+					slot = _alloc_param_slot(hue_shift, brightness, alpha)
 			if slot < 0:
 				batch_ci = RID()
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
@@ -912,14 +926,34 @@ func _build_draw_list() -> void:
 				batch_ci = _acquire_item(draw_order)
 				draw_order += 1
 				RenderingServer.canvas_item_set_material(batch_ci, mat_rid)
+				xf_is_identity = true
 			var off: Vector2 = cmd[3]
 			var x0: float = (entry[6] + off.x) if cmd[4] else off.x
 			var y0: float = (entry[7] + off.y) if cmd[4] else off.y
 			var w: float = entry[4]
 			var h: float = entry[5]
-			RenderingServer.canvas_item_add_set_transform(batch_ci, cmd[2])
-			xf_is_identity = false
-			RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(x0, y0, -w if cmd[5] else w, -h if cmd[6] else h), atlas_rid, entry[8], _slot_colors[slot])
+			var xf: Transform2D = cmd[2]
+			var rw := -w if cmd[5] else w
+			var rh := -h if cmd[6] else h
+			if xf.x.y == 0.0 and xf.y.x == 0.0 and xf.x.x > 0.0 and xf.y.y > 0.0:
+				if not xf_is_identity:
+					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
+					xf_is_identity = true
+				var sx := xf.x.x
+				var sy := xf.y.y
+				var rx := xf.origin.x + x0 * sx
+				var ry := xf.origin.y + y0 * sy
+				var rsw := rw * sx
+				var rsh := rh * sy
+				if rsw < 0.0:
+					rx -= rsw
+				if rsh < 0.0:
+					ry -= rsh
+				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(rx, ry, rsw, rsh), atlas_rid, entry[8], _slot_colors[slot])
+			else:
+				RenderingServer.canvas_item_add_set_transform(batch_ci, xf)
+				xf_is_identity = false
+				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(x0, y0, rw, rh), atlas_rid, entry[8], _slot_colors[slot])
 	if atlas_dirty:
 		atlas_texture.update(atlas_image)
 		atlas_dirty = false

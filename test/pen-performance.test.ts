@@ -52,7 +52,7 @@ test('reuse pure coordinate math within a move and preserve independent random d
   const code = fast.files.get('actors/actor_arrow/actor_arrow.gd');
   assert.match(code,/set_xy\(move_sin, move_sin\)/);
   assert.match(code,/set_xy\(move_sin_2, move_sin_2\)/);
-  assert.equal(code.match(/scratch_random\(/g)?.length,2);
+  assert.equal(code.match(/(?:scratch_random|clock\.random_unit)\(/g)?.length,2);
   assert.doesNotMatch(normal.files.get('project.godot'),/vsync_mode=0/);
   assert.match(fast.files.get('project.godot'),/window\/vsync\/vsync_mode=0/);
   assert.equal(fast.files.get('project.godot').match(/physics_ticks_per_second=\d+/)[0],

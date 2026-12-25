@@ -425,6 +425,86 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   function listArrExpr(listVar: any): string {
     return hoistedLists.get(String(listVar.id))?.arrVar ?? ref(listVar);
   }
+  type ListBaseEntry = { biVar: string; okVar: string; baseExpr: string; deps: Set<string>; listId: string; minOff: number; maxOff: number };
+  type ListBasePlan = { count: number; minOff: number; maxOff: number };
+  let listBaseCache = new Map<string, ListBaseEntry>();
+  let listBasePlan = new Map<string, ListBasePlan>();
+  function countListBases(blocks: any[]): Map<string, ListBasePlan> {
+    const plan = new Map<string, ListBasePlan>();
+    const visit = (node: any) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { for (const c of node) visit(c); return; }
+      const op = node.opcode;
+      if ((op === 'list.get' || op === 'list.replace') && node.inputs?.list && isStaticFloat(node.inputs?.index, true)) {
+        const off = parseListOffset(node.inputs.index);
+        if (off && off.baseKey !== '' && off.baseNode && Number.isInteger(off.offset) && Math.abs(off.offset) < 1000000 && isStaticFloat(off.baseNode, true)) {
+          const k = `${node.inputs.list.id}|${off.baseKey}`;
+          const prev = plan.get(k);
+          if (prev) {
+            prev.count++;
+            if (off.offset < prev.minOff) prev.minOff = off.offset;
+            if (off.offset > prev.maxOff) prev.maxOff = off.offset;
+          } else {
+            plan.set(k, { count: 1, minOff: off.offset, maxOff: off.offset });
+          }
+        }
+      }
+      if (op === 'control.repeat' || op === 'control.while' || op === 'control.for') {
+        if (node.inputs?.times) visit(node.inputs.times);
+        if (node.inputs?.condition) visit(node.inputs.condition);
+        if (node.inputs?.count) visit(node.inputs.count);
+        return;
+      }
+      if (node.inputs) {
+        for (const [k, child] of Object.entries(node.inputs)) {
+          if (k !== 'variable' && k !== 'list') visit(child);
+        }
+      } else if (node.blocks) {
+        visit(node.blocks);
+      }
+    };
+    visit(blocks);
+    return plan;
+  }
+  function resolveListBase(listVar: any, idxNode: any): { entry: ListBaseEntry; offset: number } | null {
+    if (!readability.collapseCasts || operators.mode === 'probe' || !exprEmit || !reuseActive || inShortCircuit) return null;
+    const off = parseListOffset(idxNode);
+    if (!off || off.baseKey === '' || !off.baseNode || !Number.isInteger(off.offset) || Math.abs(off.offset) >= 1000000 || !isStaticFloat(off.baseNode, true)) return null;
+    const listId = String(listVar.id);
+    const key = `${listId}|${off.baseKey}`;
+    const existing = listBaseCache.get(key);
+    if (existing) {
+      if (off.offset >= existing.minOff && off.offset <= existing.maxOff) return { entry: existing, offset: off.offset };
+      return null;
+    }
+    const plan = listBasePlan.get(key);
+    if (!plan || plan.count < 2 || off.offset < plan.minOff || off.offset > plan.maxOff) return null;
+    const bInfo = pureInfoOf(off.baseNode);
+    if (!bInfo || bInfo.lists.size > 0) return null;
+    const baseRaw = expr(off.baseNode);
+    const baseExpr = /^[A-Za-z_][A-Za-z0-9_]*$/.test(baseRaw) ? baseRaw : freeze(baseRaw, 'float');
+    const arr = listArrExpr(listVar);
+    const h = hoistedLists.get(listId);
+    const sizeExpr = h?.sizeVar ?? `${arr}.size()`;
+    const biVar = name('_bi_', 'idx');
+    const okVar = name('_bok_', 'ok');
+    const loBound = 1 - plan.minOff;
+    const hiExpr = plan.maxOff === 0 ? sizeExpr : (plan.maxOff > 0 ? `(${sizeExpr} - ${plan.maxOff})` : `(${sizeExpr} + ${-plan.maxOff})`);
+    exprEmit(`var ${biVar}: int = floori(${baseExpr})`);
+    exprEmit(`var ${okVar}: bool = (float(${biVar}) == ${baseExpr} and ${biVar} >= ${loBound} and ${biVar} <= ${hiExpr})`);
+    const entry: ListBaseEntry = { biVar, okVar, baseExpr, deps: bInfo.deps, listId, minOff: plan.minOff, maxOff: plan.maxOff };
+    listBaseCache.set(key, entry);
+    return { entry, offset: off.offset };
+  }
+  function formatListBaseIdx(biVar: string, offset: number): string {
+    const d = offset - 1;
+    if (d === 0) return biVar;
+    return d > 0 ? `${biVar} + ${d}` : `${biVar} - ${-d}`;
+  }
+  function formatListBaseFb(baseExpr: string, offset: number): string {
+    if (offset === 0) return baseExpr;
+    return offset > 0 ? `${baseExpr} + ${literal(offset)}` : `${baseExpr} - ${literal(-offset)}`;
+  }
   function inlineListRead(listVar: any, idxNode: any, fallbackLit: string): string {
     const arr = listArrExpr(listVar);
     const h = hoistedLists.get(String(listVar.id));
@@ -432,6 +512,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     if (kc !== null && Number.isInteger(kc) && kc >= 1 && kc < 2147483647) {
       if (h?.lenVar) return `(${arr}[${kc - 1}] if ${kc}.0 < ${h.lenVar} else ${fallbackLit})`;
       return `(${arr}[${kc - 1}] if ${arr}.size() >= ${kc} else ${fallbackLit})`;
+    }
+    const lb = resolveListBase(listVar, idxNode);
+    if (lb) {
+      return `(${arr}[${formatListBaseIdx(lb.entry.biVar, lb.offset)}] if ${lb.entry.okVar} else list_get(${arr}, ${formatListBaseFb(lb.entry.baseExpr, lb.offset)}))`;
     }
     const idxRaw = expr(idxNode);
     const idxVar = /^[A-Za-z_][A-Za-z0-9_]*$/.test(idxRaw) ? idxRaw : freeze(idxRaw, 'float');
@@ -451,7 +535,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   let reuseActive = false;
   let inShortCircuit = false;
   let loopTemps = new Map<string, string>();
-  let hoistedLists = new Map<string, { arrVar: string; lenVar: string | null }>();
+  let hoistedLists = new Map<string, { arrVar: string; lenVar: string | null; sizeVar: string | null }>();
   let lastPoseInfo: { lineIdx: number; indent: string; sizeCode: string; hasPostSize: boolean; hasStamp: boolean } | null = null;
   let stepperMode = false;
   const finish = () => stepperMode ? 'return false' : (owner.variant && !commands.has(owner.variant) ? 'return ""' : 'return');
@@ -486,7 +570,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     const s = finiteStringConst(v);
     return s !== null && Math.abs(s) < 1e15 ? s : null;
   }
-  function parseListOffset(idxNode: any): { baseKey: string; offset: number } | null {
+  function parseListOffset(idxNode: any): { baseKey: string; baseNode?: any; offset: number } | null {
     if (!idxNode || typeof idxNode !== 'object') return null;
     const raw = idxNode.opcode === 'cast.toNumber' ? idxNode.inputs?.target : idxNode;
     if (!raw || typeof raw !== 'object') return null;
@@ -497,20 +581,20 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       const rc = constFiniteNum(raw.inputs?.right);
       if (rc !== null && pureInfoOf(raw.inputs.left)) {
         const lRaw = raw.inputs.left.opcode === 'cast.toNumber' ? raw.inputs.left.inputs.target : raw.inputs.left;
-        return { baseKey: canonical(lRaw), offset: rc };
+        return { baseKey: canonical(lRaw), baseNode: raw.inputs.left, offset: rc };
       }
       if (lc !== null && pureInfoOf(raw.inputs.right)) {
         const rRaw = raw.inputs.right.opcode === 'cast.toNumber' ? raw.inputs.right.inputs.target : raw.inputs.right;
-        return { baseKey: canonical(rRaw), offset: lc };
+        return { baseKey: canonical(rRaw), baseNode: raw.inputs.right, offset: lc };
       }
     } else if (raw.opcode === 'op.subtract') {
       const rc = constFiniteNum(raw.inputs?.right);
       if (rc !== null && pureInfoOf(raw.inputs.left)) {
         const lRaw = raw.inputs.left.opcode === 'cast.toNumber' ? raw.inputs.left.inputs.target : raw.inputs.left;
-        return { baseKey: canonical(lRaw), offset: -rc };
+        return { baseKey: canonical(lRaw), baseNode: raw.inputs.left, offset: -rc };
       }
     }
-    if (pureInfoOf(raw)) return { baseKey: canonical(raw), offset: 0 };
+    if (pureInfoOf(raw)) return { baseKey: canonical(raw), baseNode: idxNode, offset: 0 };
     return null;
   }
   function listAccessOf(node: any): ListAccessKey | null {
@@ -1196,13 +1280,16 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           return `((0.0 if ${v} != ${v} else ${v}) if ${v} is float else number(${v}))`;
         }
         return `number(${expr(a.target)})`;
-      case 'cast.toString':
+      case 'cast.toString': {
         if (isStaticString(a.target)) return expr(a.target);
-        if (readability.collapseCasts && operators.mode !== 'probe' && isSimpleRead(a.target) && !isStaticFloat(a.target, false)) {
-          const v = expr(a.target);
+        const v = expr(a.target);
+        if (readability.collapseCasts && operators.mode !== 'probe' && !isStaticFloat(a.target, false) &&
+            !tempFloat.has(v) && !tempAnyFloat.has(v) &&
+            (isSimpleRead(a.target) || /^[A-Za-z_][A-Za-z0-9_]*$/.test(v))) {
           return `(${v} if ${v} is String else text_of(${v}))`;
         }
-        return `text_of(${expr(a.target)})`;
+        return `text_of(${v})`;
+      }
       case 'cast.toBoolean':
         return `truth(${expr(a.target)})`;
       case 'op.sin':
@@ -1263,8 +1350,24 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           'sensing.of.size':'size','sensing.of.costumeNumber':'costume #','sensing.of.costumeName':'costume name'}[op];
         return `read_of(${expr(a.object)}, ${literal(prop)})`;
       }
-      case 'op.random':
+      case 'op.random': {
+        if (readability.collapseCasts && operators.mode !== 'probe') {
+          const lo = constFiniteNum(a.low);
+          const hi = constFiniteNum(a.high);
+          if (lo !== null && hi !== null) {
+            if (lo === hi) return literal(lo);
+            const low = Math.min(lo, hi);
+            const high = Math.max(lo, hi);
+            if (a.useInts && Number.isInteger(lo) && Number.isInteger(hi)) {
+              return `(floorf(clock.random_unit() * ${literal((high + 1) - low)}) + ${literal(low)})`;
+            }
+            if (a.useFloats) {
+              return `(clock.random_unit() * ${literal(high - low)} + ${literal(low)})`;
+            }
+          }
+        }
         return `scratch_random(${expr(a.low)}, ${expr(a.high)}, ${a.useInts}, ${a.useFloats})`;
+      }
       case 'op.mod':
         if (readability.collapseCasts && isStaticFloat(a.left, true) && posConst(a.right))
           return `fposmod(${expr(a.left)}, ${expr(a.right)})`;
@@ -1325,7 +1428,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         return error(a.opcode || op);
     }
   }
-  function invalidateReuseForEffects(eff: { written: Set<string>; listsWritten: Set<string>; unsafe: boolean } | undefined) {
+  function invalidateReuseForEffects(eff: { written: Set<string>; listsWritten: Set<string>; listsResized?: Set<string>; unsafe: boolean } | undefined) {
     if (eff && !eff.unsafe) {
       for (const [key, entry] of reuseCache) {
         let dirty = false;
@@ -1333,8 +1436,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         if (!dirty) for (const lid of entry.lists) if (eff.listsWritten.has(lid)) { dirty = true; break; }
         if (dirty) reuseCache.delete(key);
       }
+      for (const [key, entry] of listBaseCache) {
+        let dirty = eff.listsResized ? eff.listsResized.has(entry.listId) : eff.listsWritten.has(entry.listId);
+        if (!dirty) for (const dep of entry.deps) if (eff.written.has(dep)) { dirty = true; break; }
+        if (dirty) listBaseCache.delete(key);
+      }
     } else {
       reuseCache.clear();
+      listBaseCache.clear();
     }
   }
   function invalidateReuseForCall(variant: string) {
@@ -1747,7 +1856,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     const indent = '    '.repeat(depth);
     const emit = (s) => lines.push(indent + s);
     const outerCache = reuseCache, outerCounts = reuseCounts, outerActive = reuseActive;
+    const outerListBaseCache = listBaseCache, outerListBasePlan = listBasePlan;
     reuseCache = inheritCache ? new Map(outerCache) : new Map();
+    listBaseCache = inheritCache ? new Map(outerListBaseCache) : new Map();
+    listBasePlan = inheritCache ? outerListBasePlan : countListBases(blocks);
     reuseCounts = countPure(blocks);
     reuseActive = true;
     const emittedBefore = lines.length;
@@ -1838,6 +1950,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           activeSegCallNodes = prevSeg;
           activeSkipPenUpNodes = prevSkip;
           reuseCache.clear();
+          listBaseCache.clear();
           index = treeSeg.endIndex;
           continue;
         }
@@ -2323,7 +2436,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           hoistedLists = new Map();
           if (!willYield && !loopEff.unsafe) {
             for (const [lid, entry] of savedHoistedLists) {
-              hoistedLists.set(lid, { arrVar: entry.arrVar, lenVar: loopEff.listsResizedByCall.has(lid) ? null : entry.lenVar });
+              const resized = loopEff.listsResizedByCall.has(lid);
+              hoistedLists.set(lid, { arrVar: entry.arrVar, lenVar: resized ? null : entry.lenVar, sizeVar: resized ? null : entry.sizeVar });
             }
             const usedLists = new Map<string, any>();
             const seenListProcs = new Set<string>();
@@ -2354,15 +2468,18 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               const existing = hoistedLists.get(lid);
               let arrVar = existing?.arrVar;
               let lenVar = existing?.lenVar ?? null;
+              let sizeVar = existing?.sizeVar ?? null;
               if (!arrVar) {
                 arrVar = name('_la_', 'list');
                 emit(`var ${arrVar}: Array = ${ref(lv)}`);
               }
               if (!lenVar && !loopEff.listsResizedByCall.has(lid)) {
+                sizeVar = name('_ls_', 'size');
+                emit(`var ${sizeVar}: int = ${arrVar}.size()`);
                 lenVar = name('_ln_', 'len');
-                emit(`var ${lenVar}: float = float(${arrVar}.size()) + 1.0`);
+                emit(`var ${lenVar}: float = float(${sizeVar}) + 1.0`);
               }
-              hoistedLists.set(lid, { arrVar, lenVar });
+              hoistedLists.set(lid, { arrVar, lenVar, sizeVar });
             }
           }
             const hoists = hoistLoopInvariants(a.do.blocks, willYield);
@@ -2680,13 +2797,15 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const arr = listArrExpr(a.list);
           emit(`${arr}.append(${expr(a.item)})`);
           const h = hoistedLists.get(String(a.list.id));
-          if (h?.lenVar) emit(`${h.lenVar} = float(${arr}.size()) + 1.0`);
+          if (h?.sizeVar) emit(`${h.sizeVar} = ${arr}.size()`);
+          if (h?.lenVar) emit(`${h.lenVar} = float(${h.sizeVar ?? `${arr}.size()`}) + 1.0`);
           break;
         }
         case 'list.deleteAll': {
           const arr = listArrExpr(a.list);
           emit(`${arr}.clear()`);
           const h = hoistedLists.get(String(a.list.id));
+          if (h?.sizeVar) emit(`${h.sizeVar} = 0`);
           if (h?.lenVar) emit(`${h.lenVar} = 1.0`);
           break;
         }
@@ -2694,14 +2813,16 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const arr = listArrExpr(a.list);
           emit(`list_delete(${arr}, ${expr(a.index)})`);
           const h = hoistedLists.get(String(a.list.id));
-          if (h?.lenVar) emit(`${h.lenVar} = float(${arr}.size()) + 1.0`);
+          if (h?.sizeVar) emit(`${h.sizeVar} = ${arr}.size()`);
+          if (h?.lenVar) emit(`${h.lenVar} = float(${h.sizeVar ?? `${arr}.size()`}) + 1.0`);
           break;
         }
         case 'list.instert': {
           const arr = listArrExpr(a.list);
           emit(`list_insert(${arr}, ${expr(a.index)}, ${expr(a.item)})`);
           const h = hoistedLists.get(String(a.list.id));
-          if (h?.lenVar) emit(`${h.lenVar} = float(${arr}.size()) + 1.0`);
+          if (h?.sizeVar) emit(`${h.sizeVar} = ${arr}.size()`);
+          if (h?.lenVar) emit(`${h.lenVar} = float(${h.sizeVar ?? `${arr}.size()`}) + 1.0`);
           break;
         }
         case 'list.replace':
@@ -2714,10 +2835,16 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               if (h?.lenVar) emit(`if ${kc}.0 < ${h.lenVar}: ${arr}[${kc - 1}] = ${valStr}`);
               else emit(`if ${arr}.size() >= ${kc}: ${arr}[${kc - 1}] = ${valStr}`);
             } else {
-              const idxRaw = expr(a.index);
-              const idxVar = /^[A-Za-z_][A-Za-z0-9_]*$/.test(idxRaw) ? idxRaw : freeze(idxRaw, 'float');
-              const lenExpr = h?.lenVar ?? `float(${arr}.size()) + 1.0`;
-              emit(`if ${idxVar} >= 1.0 and ${idxVar} < ${lenExpr}: ${arr}[floori(${idxVar}) - 1] = ${valStr}`);
+              const lb = resolveListBase(a.list, a.index);
+              if (lb) {
+                emit(`if ${lb.entry.okVar}: ${arr}[${formatListBaseIdx(lb.entry.biVar, lb.offset)}] = ${valStr}`);
+                emit(`else: list_replace(${arr}, ${formatListBaseFb(lb.entry.baseExpr, lb.offset)}, ${valStr})`);
+              } else {
+                const idxRaw = expr(a.index);
+                const idxVar = /^[A-Za-z_][A-Za-z0-9_]*$/.test(idxRaw) ? idxRaw : freeze(idxRaw, 'float');
+                const lenExpr = h?.lenVar ?? `float(${arr}.size()) + 1.0`;
+                emit(`if ${idxVar} >= 1.0 and ${idxVar} < ${lenExpr}: ${arr}[floori(${idxVar}) - 1] = ${valStr}`);
+              }
             }
           } else {
             emit(`list_replace(${listArrExpr(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
@@ -2944,6 +3071,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const id = String(b.inputs.variable.id);
           for (const [key, entry] of reuseCache)
             if (entry.deps.has(id)) reuseCache.delete(key);
+          for (const [key, entry] of listBaseCache)
+            if (entry.deps.has(id)) listBaseCache.delete(key);
           invalidateTrigForVar(id);
         } else if (LIST_MUTATORS.has(b.opcode)) {
           const id = String(b.inputs.list.id);
@@ -2956,6 +3085,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               continue;
             }
             reuseCache.delete(key);
+          }
+          if (LIST_RESIZERS.has(b.opcode)) {
+            for (const [key, entry] of listBaseCache)
+              if (entry.listId === id) listBaseCache.delete(key);
           }
         } else if (b.opcode === 'procedures.call') {
           invalidateReuseForCall(a.variant);
@@ -2974,6 +3107,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           // Pure visual/motion/pen operations never mutate Scratch variables or lists.
         } else {
           reuseCache.clear();
+          listBaseCache.clear();
           invalidateTrigForEffects(undefined);
         }
         if (pendingTrigAfterBlock?.has(b)) {
@@ -2989,6 +3123,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       reuseCache = outerCache;
       reuseCounts = outerCounts;
       reuseActive = outerActive;
+      listBaseCache = outerListBaseCache;
+      listBasePlan = outerListBasePlan;
     }
 
   if (readability.sourceMap) lines.push('# Scratch variables (original scope and declaration order)');

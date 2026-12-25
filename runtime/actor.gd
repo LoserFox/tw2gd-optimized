@@ -29,6 +29,10 @@ var collision_inverse_cache := PackedFloat32Array()
 static var _zero_effects := {"color": 0.0, "fisheye": 0.0, "whirl": 0.0, "pixelate": 0.0, "mosaic": 0.0, "brightness": 0.0, "ghost": 0.0}
 static var _default_pen_params := {"color": 66.66, "saturation": 100.0, "brightness": 100.0, "transparency": 0.0}
 const _EMPTY_PARAMS: Array = []
+var _last_xf_ang: float = NAN
+var _last_xf_sc: float = NAN
+var _last_xf_x: Vector2 = Vector2.RIGHT
+var _last_xf_y: Vector2 = Vector2.DOWN
 
 func _ready() -> void:
 	_bind_components()
@@ -381,9 +385,12 @@ func move_steps(distance: float) -> void:
 
 func turn_to(angle: float) -> void:
 	if is_finite(angle):
-		if angle == heading and angle > -180.0 and angle <= 180.0:
-			return
-		heading = fposmod(angle + 179.0, 360.0) - 179.0
+		if angle > -180.0 and angle <= 180.0:
+			if angle == heading:
+				return
+			heading = angle
+		else:
+			heading = fposmod(angle + 179.0, 360.0) - 179.0
 		if visible and _setup_complete: clock.mark_redraw()
 
 func switch_costume(value: Variant, known_index := -1) -> void:
@@ -418,11 +425,12 @@ func switch_costume(value: Variant, known_index := -1) -> void:
 	if _setup_complete and visible: clock.mark_redraw()
 
 func set_xy(x: float, y: float) -> void:
-	if _setup_complete and self == stage: return
-	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
-		var position_values := fenced_position(x, y)
-		x = position_values[0]; y = position_values[1]
-	if pen_comp and pen_comp.pen_is_down:
+	if _setup_complete:
+		if self == stage: return
+		if clock.renderer_semantics and clock.renderer_fencing:
+			var position_values := fenced_position(x, y)
+			x = position_values[0]; y = position_values[1]
+	if pen_comp != null and pen_comp.pen_is_down:
 		var previous := Vector2(scratch_x, scratch_y)
 		scratch_x = x
 		scratch_y = y
@@ -430,28 +438,29 @@ func set_xy(x: float, y: float) -> void:
 	else:
 		scratch_x = x
 		scratch_y = y
-		if visible and clock:
+		if visible and clock != null:
 			clock.mark_redraw()
 
 func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Variant, known_index: int = -1, do_stamp: bool = false, post_size: bool = false) -> void:
-	if _setup_complete and self == stage:
-		switch_costume(costume_val, known_index)
-		if do_stamp:
-			pen_stamp()
-		return
-	if _setup_complete and clock.renderer_semantics and clock.renderer_fencing:
-		set_xy(x, y)
-		turn_to(angle)
-		if post_size:
+	if _setup_complete:
+		if self == stage:
 			switch_costume(costume_val, known_index)
-			set_sprite_size(percent)
-		else:
-			set_sprite_size(percent)
-			switch_costume(costume_val, known_index)
-		if do_stamp:
-			pen_stamp()
-		return
-	if pen_comp and pen_comp.pen_is_down:
+			if do_stamp:
+				pen_stamp()
+			return
+		if clock.renderer_semantics and clock.renderer_fencing:
+			set_xy(x, y)
+			turn_to(angle)
+			if post_size:
+				switch_costume(costume_val, known_index)
+				set_sprite_size(percent)
+			else:
+				set_sprite_size(percent)
+				switch_costume(costume_val, known_index)
+			if do_stamp:
+				pen_stamp()
+			return
+	if pen_comp != null and pen_comp.pen_is_down:
 		var previous := Vector2(scratch_x, scratch_y)
 		scratch_x = x
 		scratch_y = y
@@ -460,13 +469,12 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 		scratch_x = x
 		scratch_y = y
 	if is_finite(angle):
-		if angle != heading or angle <= -180.0 or angle > 180.0:
-			heading = fposmod(angle + 179.0, 360.0) - 179.0
-	if clock.renderer_semantics and not outfits.is_empty():
-		if percent >= 0.0:
-			size_percent = percent
+		if angle > -180.0 and angle <= 180.0:
+			heading = angle
 		else:
-			set_sprite_size(percent)
+			heading = fposmod(angle + 179.0, 360.0) - 179.0
+	if clock.renderer_semantics and percent < 0.0 and not outfits.is_empty():
+		set_sprite_size(percent)
 	else:
 		size_percent = percent
 	if known_index >= 0 and costume == known_index:
@@ -483,7 +491,7 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 					switch_costume(costume_val, known_index)
 		else:
 			switch_costume(costume_val, known_index)
-	if visible and clock:
+	if visible and clock != null:
 		clock.mark_redraw()
 	if do_stamp:
 		var pen = clock.pen
@@ -501,7 +509,15 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 					var sc: float = size_percent * 0.01 * float(meta[3])
 					var xf: Transform2D
 					if _style_mode == 0 and heading != 90.0:
-						xf = Transform2D(deg_to_rad(heading - 90.0), Vector2(sc, sc), 0.0, pos)
+						if heading != _last_xf_ang or sc != _last_xf_sc:
+							var rad := deg_to_rad(heading - 90.0)
+							var c := cos(rad) * sc
+							var s := sin(rad) * sc
+							_last_xf_x = Vector2(c, s)
+							_last_xf_y = Vector2(-s, c)
+							_last_xf_ang = heading
+							_last_xf_sc = sc
+						xf = Transform2D(_last_xf_x, _last_xf_y, pos)
 					else:
 						xf = Transform2D(Vector2(sc, 0.0), Vector2(0.0, sc), pos)
 					var flip_h_val: bool = _style_mode == 1 and heading < 0.0

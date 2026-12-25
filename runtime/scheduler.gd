@@ -262,9 +262,9 @@ func run_frame() -> void:
 		var i := 0
 		while i < sweep.size():
 			var job: ScriptThread = sweep[i]
-			if job != null and job.state != 5 and not job.restarted and not job.stopped:
+			if job != null:
 				var old_state := job.state
-				if old_state == 0 or old_state == 2:
+				if (old_state == 2 or old_state == 0) and not job.restarted and not job.stopped:
 					current_thread = job
 					job.state = 1
 					job.fuel = 2000000
@@ -292,6 +292,9 @@ func run_frame() -> void:
 						job.wake.emit()
 					current_thread = null
 					stepped = true
+				elif old_state == 5 or job.restarted or job.stopped:
+					if i < _dead_hint:
+						_dead_hint = i
 				elif (old_state == 3 and frame >= job.deadline) or (old_state == 4 and _joined(job)):
 					stepped = _step(job) or stepped
 					if job.state == 5 or job.restarted or job.stopped:
@@ -521,7 +524,9 @@ func _sync_layers(changed_actor = null, membership_changed := true) -> void:
 	_reversed_dirty = true
 	if changed_actor == null:
 		_bcast_dirty = true
-	elif not _bcast_dirty:
+		_poll_dirty = true
+		return
+	if not _bcast_dirty:
 		var keys: Array = changed_actor.get_broadcast_keys()
 		if not keys.is_empty():
 			if membership_changed:
@@ -531,7 +536,7 @@ func _sync_layers(changed_actor = null, membership_changed := true) -> void:
 				for k in keys:
 					if _bcast_multi.has(k) and not _bcast_dirty_keys.has(k):
 						_bcast_dirty_keys[k] = true
-	if changed_actor == null or (membership_changed and changed_actor.has_poll_hats()) or (not membership_changed and _poll_actors.size() > 1 and changed_actor.has_poll_hats()):
+	if not _poll_dirty and ((membership_changed and changed_actor.has_poll_hats()) or (not membership_changed and _poll_actors.size() > 1 and changed_actor.has_poll_hats())):
 		_poll_dirty = true
 
 func flush_layers() -> void:
@@ -557,13 +562,17 @@ func move_layer(actor, front: bool) -> void:
 		if executable_actors[n - 1] == actor:
 			mark_redraw()
 			return
-		executable_actors.erase(actor)
+		var idx := executable_actors.find(actor)
+		if idx >= 0:
+			executable_actors.remove_at(idx)
 		executable_actors.append(actor)
 	else:
 		if executable_actors[1] == actor:
 			mark_redraw()
 			return
-		executable_actors.erase(actor)
+		var idx := executable_actors.find(actor)
+		if idx >= 0:
+			executable_actors.remove_at(idx)
 		executable_actors.insert(1, actor)
 	_sync_layers(actor, false)
 	mark_redraw()

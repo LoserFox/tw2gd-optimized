@@ -950,7 +950,8 @@ static func _analytic_eval_stamp(
 	sp_sum: Dictionary, actor_pts: Array[Vector2], covered: PackedByteArray,
 	uncertain_occl: PackedByteArray, remaining_keys: Dictionary, matched_keys: Dictionary,
 	target_rgbs: Array[Vector3i], target_keys_list: Array[int],
-	has_stamp_in_front: bool, uncovered_ref: Array[int], semi_state: Array
+	has_stamp_in_front: bool, uncovered_ref: Array[int], semi_state: Array,
+	own_x0: float = 0.0, own_y0: float = 0.0, own_x1: float = -1.0, own_y1: float = -1.0
 ) -> String:
 	var det := xf.x.x * xf.y.y - xf.x.y * xf.y.x
 	if absf(det) <= 1e-9:
@@ -975,26 +976,52 @@ static func _analytic_eval_stamp(
 	var is_opaque_ghost := ghost_alpha >= 0.9999
 	var no_color_eff := col_eff == 0.0 and bri_eff == 0.0
 	var pt_count := actor_pts.size()
-	# O(1) stamp-level SAT precheck across the uncovered actor_pts bounding box.
+	# O(1) stamp-level SAT precheck via 4-corner OBB transform when own bounds provided.
 	var ixx := inv_xf.x.x; var ixy := inv_xf.x.y
 	var iyx := inv_xf.y.x; var iyy := inv_xf.y.y
 	var iox := inv_xf.origin.x - pos.x; var ioy := inv_xf.origin.y - pos.y
-	var all_tx0 := INF; var all_tx1 := -INF
-	var all_ty0 := INF; var all_ty1 := -INF
-	for p in pt_count:
-		if covered[p] != 0:
-			continue
-		var ap := actor_pts[p]
-		var ltx := ap.x * ixx + ap.y * iyx + iox
-		var lty := ap.x * ixy + ap.y * iyy + ioy
-		if flip_h: ltx = tex_size.x - ltx
-		if flip_v: lty = tex_size.y - lty
-		if ltx < all_tx0: all_tx0 = ltx
-		if ltx > all_tx1: all_tx1 = ltx
-		if lty < all_ty0: all_ty0 = lty
-		if lty > all_ty1: all_ty1 = lty
-	if not is_finite(all_tx0):
-		return ""
+	var all_tx0: float
+	var all_tx1: float
+	var all_ty0: float
+	var all_ty1: float
+	if own_x1 >= own_x0:
+		var c0x := own_x0 * ixx + own_y0 * iyx + iox
+		var c0y := own_x0 * ixy + own_y0 * iyy + ioy
+		var c1x := own_x1 * ixx + own_y0 * iyx + iox
+		var c1y := own_x1 * ixy + own_y0 * iyy + ioy
+		var c2x := own_x0 * ixx + own_y1 * iyx + iox
+		var c2y := own_x0 * ixy + own_y1 * iyy + ioy
+		var c3x := own_x1 * ixx + own_y1 * iyx + iox
+		var c3y := own_x1 * ixy + own_y1 * iyy + ioy
+		all_tx0 = minf(minf(c0x, c1x), minf(c2x, c3x))
+		all_tx1 = maxf(maxf(c0x, c1x), maxf(c2x, c3x))
+		all_ty0 = minf(minf(c0y, c1y), minf(c2y, c3y))
+		all_ty1 = maxf(maxf(c0y, c1y), maxf(c2y, c3y))
+		if flip_h:
+			var t0 := tex_size.x - all_tx1
+			all_tx1 = tex_size.x - all_tx0
+			all_tx0 = t0
+		if flip_v:
+			var t1 := tex_size.y - all_ty1
+			all_ty1 = tex_size.y - all_ty0
+			all_ty0 = t1
+	else:
+		all_tx0 = INF; all_tx1 = -INF
+		all_ty0 = INF; all_ty1 = -INF
+		for p in pt_count:
+			if covered[p] != 0:
+				continue
+			var ap := actor_pts[p]
+			var ltx := ap.x * ixx + ap.y * iyx + iox
+			var lty := ap.x * ixy + ap.y * iyy + ioy
+			if flip_h: ltx = tex_size.x - ltx
+			if flip_v: lty = tex_size.y - lty
+			if ltx < all_tx0: all_tx0 = ltx
+			if ltx > all_tx1: all_tx1 = ltx
+			if lty < all_ty0: all_ty0 = lty
+			if lty > all_ty1: all_ty1 = lty
+		if not is_finite(all_tx0):
+			return ""
 	var gix0 := floori(all_tx0 - rad_x)
 	var gix1 := floori(all_tx1 + rad_x)
 	var giy0 := floori(all_ty0 - rad_y)
@@ -1432,7 +1459,8 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 					var stamp_err := _analytic_eval_stamp(
 						tex, xf, off, centered, flip_h, flip_v, ghost_alpha, col_eff, bri_eff,
 						sp_sum, actor_pts, covered, uncertain_occl, remaining_keys, matched_keys,
-						target_rgbs, target_keys_list, has_stamp_in_front, unc_ref, semi_state
+						target_rgbs, target_keys_list, has_stamp_in_front, unc_ref, semi_state,
+						own_x0, own_y0, own_x1, own_y1
 					)
 					uncovered_count = unc_ref[0]
 					if stamp_err != "":
