@@ -26,10 +26,23 @@ var _bri_eff := 0.0
 var _nonwarp_params: Array = []
 var _nonwarp_params_dirty := true
 static var _axes := {}
+static var _nonwarp_cache := {}
+const _BRI100_PARAMS: Array = [0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, Vector2.ZERO]
 
 func nonwarp_stamp_params() -> Array:
 	if _nonwarp_params_dirty:
-		_nonwarp_params = [_hue_eff, 0.0, 0.0, 0.0, 0.0, _bri_eff, effects.ghost, Vector2.ZERO]
+		var g: float = effects.ghost
+		if _hue_eff == 0.0 and _bri_eff == 100.0 and g == 0.0:
+			_nonwarp_params = _BRI100_PARAMS
+		else:
+			var key := Vector3(_hue_eff, _bri_eff, g)
+			var cached: Variant = _nonwarp_cache.get(key)
+			if cached != null:
+				_nonwarp_params = cached
+			else:
+				_nonwarp_params = [_hue_eff, 0.0, 0.0, 0.0, 0.0, _bri_eff, g, Vector2.ZERO]
+				if _nonwarp_cache.size() < 128:
+					_nonwarp_cache[key] = _nonwarp_params
 		_nonwarp_params_dirty = false
 	return _nonwarp_params
 

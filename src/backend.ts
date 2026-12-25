@@ -422,6 +422,22 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     errors.push({ target: t.name, block: current, opcode, reason });
     return 'null';
   }
+  function listArrExpr(listVar: any): string {
+    return hoistedLists.get(String(listVar.id))?.arrVar ?? ref(listVar);
+  }
+  function inlineListRead(listVar: any, idxNode: any, fallbackLit: string): string {
+    const arr = listArrExpr(listVar);
+    const h = hoistedLists.get(String(listVar.id));
+    const kc = constFiniteNum(idxNode);
+    if (kc !== null && Number.isInteger(kc) && kc >= 1 && kc < 2147483647) {
+      if (h?.lenVar) return `(${arr}[${kc - 1}] if ${kc}.0 < ${h.lenVar} else ${fallbackLit})`;
+      return `(${arr}[${kc - 1}] if ${arr}.size() >= ${kc} else ${fallbackLit})`;
+    }
+    const idxRaw = expr(idxNode);
+    const idxVar = /^[A-Za-z_][A-Za-z0-9_]*$/.test(idxRaw) ? idxRaw : freeze(idxRaw, 'float');
+    const lenExpr = h?.lenVar ?? `float(${arr}.size()) + 1.0`;
+    return `(${arr}[floori(${idxVar}) - 1] if ${idxVar} >= 1.0 and ${idxVar} < ${lenExpr} else ${fallbackLit})`;
+  }
   function ref(v) {
     const global = v.scope === 'stage';
     const ident = (global ? globals : locals).get(String(v.id));
@@ -435,6 +451,8 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   let reuseActive = false;
   let inShortCircuit = false;
   let loopTemps = new Map<string, string>();
+  let hoistedLists = new Map<string, { arrVar: string; lenVar: string | null }>();
+  let lastPoseInfo: { lineIdx: number; indent: string; sizeCode: string; hasPostSize: boolean; hasStamp: boolean } | null = null;
   let stepperMode = false;
   const finish = () => stepperMode ? 'return false' : (owner.variant && !commands.has(owner.variant) ? 'return ""' : 'return');
   function containsReporter(node) {
@@ -567,15 +585,12 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         const info = pureInfoOf(value);
         if (info) counts.set(info.key, (counts.get(info.key) || 0) + 1);
         if (value.opcode === 'procedures.call' && Array.isArray(value.inputs?.arguments)) {
-          const flags = numericUse.get(value.inputs.variant);
-          if (flags) {
-            for (let i = 0; i < value.inputs.arguments.length; i++) {
-              const arg = value.inputs.arguments[i];
-              if (flags[i] && arg?.opcode === 'list.get') {
-                const synth = { opcode: 'cast.toNumber', inputs: { target: arg } };
-                const sInfo = pureInfoOf(synth);
-                if (sInfo) counts.set(sInfo.key, (counts.get(sInfo.key) || 0) + 1);
-              }
+          for (let i = 0; i < value.inputs.arguments.length; i++) {
+            const arg = value.inputs.arguments[i];
+            if (arg?.opcode === 'list.get' && numericArg(value.inputs.variant, i)) {
+              const synth = { opcode: 'cast.toNumber', inputs: { target: arg } };
+              const sInfo = pureInfoOf(synth);
+              if (sInfo) counts.set(sInfo.key, (counts.get(sInfo.key) || 0) + 1);
             }
           }
         }
@@ -590,7 +605,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         if (key !== 'blocks' && key !== 'variable') walk(child);
     }
     for (const block of blocks || []) {
-      if (block.opcode === 'control.if') walk(block);
+      if (block.opcode === 'control.if' || block.opcode === 'procedures.call') walk(block);
       else walk(block.inputs);
     }
     return counts;
@@ -598,6 +613,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   // Compute transitive side-effects per procedure on this target so loops
   // calling pure-visual/local procedures can hoist loop-invariant globals.
   const LIST_MUTATORS = new Set(['list.add', 'list.delete', 'list.deleteAll', 'list.insert', 'list.instert', 'list.replace']);
+  const LIST_RESIZERS = new Set(['list.add', 'list.delete', 'list.deleteAll', 'list.insert', 'list.instert']);
   function scanEffects(blocks, effects, procCallsOut?: Set<string>) {
     function scanExpr(node) {
       if (!node || typeof node !== 'object') return;
@@ -609,6 +625,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if (pe) {
             for (const id of pe.written) effects.written.add(id);
             for (const id of pe.listsWritten) effects.listsWritten.add(id);
+            for (const id of pe.listsResized) effects.listsResized.add(id);
             if (pe.unsafe) effects.unsafe = true;
             if (pe.unknown) effects.unknown = true;
           } else {
@@ -630,7 +647,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         }
       } else if (op && LIST_MUTATORS.has(op)) {
         const v = block.inputs.list;
-        if (v) effects.listsWritten.add(String(v.id));
+        if (v) {
+          effects.listsWritten.add(String(v.id));
+          if (LIST_RESIZERS.has(op)) effects.listsResized.add(String(v.id));
+        }
       } else if (op === 'procedures.call') {
         if (procCallsOut) procCallsOut.add(block.inputs.variant);
         else {
@@ -638,6 +658,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if (pe) {
             for (const id of pe.written) effects.written.add(id);
             for (const id of pe.listsWritten) effects.listsWritten.add(id);
+            for (const id of pe.listsResized) effects.listsResized.add(id);
             if (pe.unsafe) effects.unsafe = true;
             if (pe.unknown) effects.unknown = true;
           } else {
@@ -665,9 +686,9 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     }
     return effects;
   }
-  const procEffects = new Map<string, {written: Set<string>, listsWritten: Set<string>, unsafe: boolean, unknown: boolean, calls: Set<string>}>();
+  const procEffects = new Map<string, {written: Set<string>, listsWritten: Set<string>, listsResized: Set<string>, unsafe: boolean, unknown: boolean, calls: Set<string>}>();
   for (const p of t.procedures) {
-    const eff = {written: new Set<string>(), listsWritten: new Set<string>(), unsafe: Boolean(p.yields), unknown: false, calls: new Set<string>()};
+    const eff = {written: new Set<string>(), listsWritten: new Set<string>(), listsResized: new Set<string>(), unsafe: Boolean(p.yields), unknown: false, calls: new Set<string>()};
     scanEffects(Array.isArray(p.body) ? p.body : p.body?.blocks, eff, eff.calls);
     procEffects.set(p.variant, eff);
   }
@@ -683,6 +704,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         }
         for (const id of ce.written) if (!eff.written.has(id)) { eff.written.add(id); peChanged = true; }
         for (const id of ce.listsWritten) if (!eff.listsWritten.has(id)) { eff.listsWritten.add(id); peChanged = true; }
+        for (const id of ce.listsResized) if (!eff.listsResized.has(id)) { eff.listsResized.add(id); peChanged = true; }
         if (ce.unsafe && !eff.unsafe) { eff.unsafe = true; peChanged = true; }
         if (ce.unknown && !eff.unknown) { eff.unknown = true; peChanged = true; }
       }
@@ -691,7 +713,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
   // Loop-invariant expressions may move before the loop only when nothing in
   // the body can change their inputs. Calls, list writes and yields can run
   // other scripts, so those cases may only hoist non-global, non-argument math.
-  function loopEffects(blocks, effects = {written:new Set<string>(), listsWritten:new Set<string>(), unsafe:false, unknown:false}) {
+  function loopEffects(blocks, effects = {written:new Set<string>(), listsWritten:new Set<string>(), listsResized:new Set<string>(), unsafe:false, unknown:false}) {
     return scanEffects(blocks, effects);
   }
   function hoistLoopInvariants(blocks, yields) {
@@ -1042,19 +1064,37 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
         };
         const fastStr = tryConstStr(a.left, a.right) ?? tryConstStr(a.right, a.left);
         if (fastStr) return fastStr;
-        // Exact inline fast path for small integer constants 0..9 against a simple Variant read.
+        // Exact inline fast path for small integer constants 0..9 against a simple Variant read or inline list.get.
         const trySmallInt = (other, cNode) => {
-          if (!isSimpleRead(other)) return null;
           const k = smallIntConst(cNode);
           if (k === null) return null;
-          const ox = expr(other);
-          if (isFloatResult(other)) return `(${ox} == ${k}.0)`;
+          let ox: string | null = null;
+          if (isSimpleRead(other)) {
+            ox = expr(other);
+            if (isFloatResult(other)) return `(${ox} == ${k}.0)`;
+          } else if (other?.opcode === 'list.get' && isStaticFloat(other.inputs?.index, true) && exprEmit && reuseActive && !inShortCircuit) {
+            ox = freeze(inlineListRead(other.inputs.list, other.inputs.index, '""'));
+          }
+          if (ox === null) return null;
           const strGuard = k === 0 ? `${ox} is String and ${ox}.length() <= 1 and ${ox} != "\\t"` : `${ox} is String and ${ox}.length() <= 1`;
           const fb = readability.arithmeticHelpers ? `scratch_equal(${ox}, ${k}.0)` : `compare(${ox}, ${k}.0) == 0`;
           return `((${ox} == ${k}.0) if ${ox} is float else ((${ox} == "${k}") if ${strGuard} else ${fb}))`;
         };
         const fastInt = trySmallInt(a.left, a.right) ?? trySmallInt(a.right, a.left);
         if (fastInt) return fastInt;
+      }
+      if ((op === 'op.greater' || op === 'op.less') && readability.collapseCasts && operators.mode !== 'probe' && !containsReporter(node)) {
+        const isZeroConst = (n) => n?.opcode === 'constant' && (n.inputs?.value === 0 || (typeof n.inputs?.value === 'string' && finiteStringConst(n.inputs.value) === 0));
+        if (isSimpleRead(a.left) && !isFloatResult(a.left) && isZeroConst(a.right)) {
+          const ox = expr(a.left);
+          const fb = readability.arithmeticHelpers ? `scratch_${op === 'op.greater' ? 'greater' : 'less'}(${ox}, 0.0)` : `compare(${ox}, 0.0) ${cmp[op]} 0`;
+          return `((${ox} ${cmp[op]} 0.0) if ${ox} is float else ${fb})`;
+        }
+        if (isZeroConst(a.left) && isSimpleRead(a.right) && !isFloatResult(a.right)) {
+          const ox = expr(a.right);
+          const fb = readability.arithmeticHelpers ? `scratch_${op === 'op.greater' ? 'greater' : 'less'}(0.0, ${ox})` : `compare(0.0, ${ox}) ${cmp[op]} 0`;
+          return `((0.0 ${cmp[op]} ${ox}) if ${ox} is float else ${fb})`;
+        }
       }
       if(readability.arithmeticHelpers)return `scratch_${({ 'op.less':'less','op.greater':'greater','op.equals':'equal'})[op]}(${expr(a.left)}, ${expr(a.right)})`;
       return `compare(${expr(a.left)}, ${expr(a.right)}) ${cmp[op]} 0`;
@@ -1089,14 +1129,11 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           if(target.opcode==='cast.toNumber')return expr(target);
           if(isNonNaNFloat(target, false)) return expr(target);
           if(target.opcode==='list.get' && isStaticFloat(target.inputs?.index, true)) {
-            const lstRef = ref(target.inputs.list);
-            const idxRaw = expr(target.inputs.index);
             if (exprEmit && reuseActive && !inShortCircuit) {
-              const idxVar = /^[A-Za-z_][A-Za-z0-9_]*$/.test(idxRaw) ? idxRaw : freeze(idxRaw, 'float');
-              const lv = freeze(`(${lstRef}[floori(${idxVar}) - 1] if ${idxVar} >= 1.0 and ${idxVar} < float(${lstRef}.size()) + 1.0 else 0.0)`);
+              const lv = freeze(inlineListRead(target.inputs.list, target.inputs.index, '0.0'));
               return `((0.0 if is_nan(${lv}) else ${lv}) if ${lv} is float else number(${lv}))`;
             }
-            return `list_get_num(${lstRef}, ${idxRaw})`;
+            return `list_get_num(${listArrExpr(target.inputs.list)}, ${expr(target.inputs.index)})`;
           }
           if(target.opcode==='var.get' && types?.stable(t,target.inputs.variable))return expr(target);
           if(target.type && (target.type&~InputType.NUMBER)===0 && ['cast.toInteger','op.length','list.length','list.indexOf','op.abs','op.floor','op.ceiling','op.round','op.add','op.subtract','op.multiply','op.divide','op.mod','op.random','op.sin','op.cos','op.tan','op.asin','op.acos','op.atan','op.sqrt','op.ln','op.log','op.e^','op.10^','motion.x','motion.y','motion.direction','looks.size','looks.costumeNumber','looks.backdropNumber','timer.get'].includes(target.opcode))return expr(target);
@@ -1117,6 +1154,10 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             return `(0.0 if is_nan(${ft}) else ${ft})`;
           }
           return `number(${v})`;
+        }
+        if (readability.collapseCasts && operators.mode !== 'probe' && isSimpleRead(a.target)) {
+          const v = expr(a.target);
+          return `((0.0 if is_nan(${v}) else ${v}) if ${v} is float else number(${v}))`;
         }
         return `number(${expr(a.target)})`;
       case 'cast.toString':
@@ -1194,9 +1235,15 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       case 'op.contains':
         return `(${expr(a.contains)}.to_lower() in ${expr(a.string)}.to_lower())`;
       case 'list.get':
-        return `list_get(${ref(a.list)}, ${expr(a.index)})`;
-      case 'list.length':
-        return `float(${ref(a.list)}.size())`;
+        if (readability.collapseCasts && operators.mode !== 'probe' && isStaticFloat(a.index, true) && exprEmit && reuseActive && !inShortCircuit) {
+          return inlineListRead(a.list, a.index, '""');
+        }
+        return `list_get(${listArrExpr(a.list)}, ${expr(a.index)})`;
+      case 'list.length': {
+        const h = hoistedLists.get(String(a.list.id));
+        if (h?.lenVar) return `(${h.lenVar} - 1.0)`;
+        return `float(${listArrExpr(a.list)}.size())`;
+      }
       case 'list.indexOf':
         return `float(list_find(${ref(a.list)}, ${expr(a.item)}))`;
       case 'list.contains':
@@ -1645,6 +1692,15 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
     invalidateTrigForEffects(pe);
     return true;
   }
+  function readsPoseState(node: any, allowDir: boolean): boolean {
+    if (!node || typeof node !== 'object') return false;
+    if (Array.isArray(node)) return node.some(c => readsPoseState(c, allowDir));
+    const op = node.opcode;
+    if (op === 'procedures.call' || op === 'motion.x' || op === 'motion.y' ||
+        op === 'looks.size' || op === 'looks.costumeNumber' || op === 'looks.costumeName' ||
+        (!allowDir && op === 'motion.direction')) return true;
+    return Object.values(node).some(c => readsPoseState(c, allowDir));
+  }
   function stack(blocks, depth = 1, inheritCache = false) {
     const yieldCode = scheduled ? 'await clock.yield_thread(_ctx)' : 'await clock.tick';
     const indent = '    '.repeat(depth);
@@ -1674,6 +1730,37 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       }
       if (activeSkipPenUpNodes?.has(b)) {
         continue;
+      }
+      const prevPose = lastPoseInfo;
+      lastPoseInfo = null;
+      if (prevPose && !prevPose.hasStamp && prevPose.indent === indent && prevPose.lineIdx === lines.length - 1 &&
+          !probe && !skipVisualInVariant && !positionFnOverride && !activeSegBatch) {
+        const tail = prevPose.hasPostSize ? ', false, true)' : ', false)';
+        if (lines[prevPose.lineIdx].endsWith(tail)) {
+          if (b.opcode === 'looks.setSize' && !prevPose.hasPostSize && pureInfoOf(a.size) && !readsPoseState(a, false)) {
+            const savedLen = lines.length;
+            const nextSz = expr(a.size);
+            if (lines.length === savedLen && nextSz === prevPose.sizeCode) {
+              lines[prevPose.lineIdx] = lines[prevPose.lineIdx].slice(0, -tail.length) + ', false, true)';
+              lastPoseInfo = { ...prevPose, hasPostSize: true };
+              continue;
+            }
+            emit(`set_sprite_size(${nextSz})`);
+            continue;
+          }
+          if (b.opcode === 'pen.stamp') {
+            lines[prevPose.lineIdx] = lines[prevPose.lineIdx].slice(0, -tail.length) + (prevPose.hasPostSize ? ', true, true)' : ', true)');
+            continue;
+          }
+          if (b.opcode === 'control.if' && !a.whenFalse?.blocks?.length &&
+              a.whenTrue?.blocks?.length === 1 && a.whenTrue.blocks[0].opcode === 'pen.stamp' &&
+              !readsPoseState(a.condition, false)) {
+            const poseLine = lines.pop()!;
+            const condStr = expr(a.condition);
+            lines.push(poseLine.slice(0, -tail.length) + (prevPose.hasPostSize ? `, ${condStr}, true)` : `, ${condStr})`));
+            continue;
+          }
+        }
       }
       if (activeSegCallNodes?.has(b)) {
         const segSuffix = activeSegCallNodes.get(b)!;
@@ -1818,15 +1905,6 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           blocks[index + 2].opcode === 'looks.setSize' &&
           blocks[index + 3].opcode === 'looks.switchCostume') {
         const bXY = b, bDir = blocks[index + 1], bSz = blocks[index + 2], bCos = blocks[index + 3];
-        const readsPoseState = (node: any, allowDir: boolean): boolean => {
-          if (!node || typeof node !== 'object') return false;
-          if (Array.isArray(node)) return node.some(c => readsPoseState(c, allowDir));
-          const op = node.opcode;
-          if (op === 'procedures.call' || op === 'motion.x' || op === 'motion.y' ||
-              op === 'looks.size' || op === 'looks.costumeNumber' || op === 'looks.costumeName' ||
-              (!allowDir && op === 'motion.direction')) return true;
-          return Object.values(node).some(c => readsPoseState(c, allowDir));
-        };
         if (!readsPoseState(bXY.inputs, true) &&
             !readsPoseState(bDir.inputs, foldedInitialDir !== null) &&
             !readsPoseState(bSz.inputs, false) &&
@@ -1901,6 +1979,9 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           const cosStr = expr(bCos.inputs.costume);
           const hint = costumeHint(bCos.inputs.costume);
           emit(`set_pose(${xStr}, ${yStr}, ${dirStr}, ${szStr}, ${cosStr}, ${hint === undefined ? -1 : hint}, ${stampExpr}${postSize ? ', true' : ''})`);
+          if (stampExpr === 'false') {
+            lastPoseInfo = { lineIdx: lines.length - 1, indent, sizeCode: szStr, hasPostSize: postSize, hasStamp: false };
+          }
           index += consumed - 1;
           continue;
         }
@@ -2097,11 +2178,33 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               if (needFuel) emit(`        _ctx.fuel -= ${nVar}`);
               const ptsVar = name('stroke_pts_', 'pts');
               const piVar = name('stroke_i_', 'i');
+              const hPrevVar = name('stroke_h_', 'h');
+              const hCosVar = name('stroke_hc_', 'hc');
+              const hSinVar = name('stroke_hs_', 'hs');
               emit(`        var ${ptsVar} := PackedVector2Array()`);
               emit(`        ${ptsVar}.resize(${nVar} * 2)`);
               emit(`        var ${piVar}: int = 0`);
-              emit(`        for _i${depth} in range(${nVar}):`);
+              emit(`        var ${hPrevVar}: float = NAN`);
+              emit(`        var ${hCosVar}: float = 0.0`);
+              emit(`        var ${hSinVar}: float = 0.0`);
               const loopEff = loopEffects(a.do.blocks);
+              const savedStrokeTrig = activeTrigCache;
+              if (!loopEff.unsafe) {
+                const posVar = posStroke.posCall.inputs?.variant;
+                const cTrig = posVar ? trigCacheByProc.get(posVar) : null;
+                if (cTrig) {
+                  activeTrigCache = activeTrigCache ? new Map(activeTrigCache) : new Map();
+                  for (const [tk, spec] of cTrig) {
+                    if (!spec.afterBlock && (spec.kind === 'var' || spec.kind === 'sub90_var') &&
+                        spec.variable && !loopEff.written.has(String(spec.variable.id)) &&
+                        !activeTrigCache.has(tk)) {
+                      emitTrigSpecPrelude(spec, indent + '        ');
+                      activeTrigCache.set(tk, spec);
+                    }
+                  }
+                }
+              }
+              emit(`        for _i${depth} in range(${nVar}):`);
               if (loopEff.unsafe || loopEff.unknown) knownFloatVars.clear();
               else for (const id of loopEff.written) knownFloatVars.delete(id);
               const prevEmit = exprEmit;
@@ -2114,10 +2217,14 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               const dV = name('stroke_d_', 'dist');
               const nxV = name('stroke_nx_', 'nx');
               const nyV = name('stroke_ny_', 'ny');
-              emit(`            var ${radV}: float = deg_to_rad(90.0 - heading)`);
+              emit(`            if heading != ${hPrevVar}:`);
+              emit(`                ${hPrevVar} = heading`);
+              emit(`                var ${radV}: float = deg_to_rad(90.0 - heading)`);
+              emit(`                ${hCosVar} = cos(${radV})`);
+              emit(`                ${hSinVar} = sin(${radV})`);
               emit(`            var ${dV}: float = ${expr(posStroke.stepExpr)}`);
-              emit(`            var ${nxV}: float = scratch_x + cos(${radV}) * ${dV}`);
-              emit(`            var ${nyV}: float = scratch_y + sin(${radV}) * ${dV}`);
+              emit(`            var ${nxV}: float = scratch_x + ${hCosVar} * ${dV}`);
+              emit(`            var ${nyV}: float = scratch_y + ${hSinVar} * ${dV}`);
               if (posStroke.penCond) {
                 const condExpr = expr(posStroke.penCond);
                 const condTest = posStroke.drawWhenTrue ? condExpr : `not (${condExpr})`;
@@ -2136,6 +2243,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               if (posStroke.trailingBlocks.length) {
                 stack(posStroke.trailingBlocks, depth + 3);
               }
+              activeTrigCache = savedStrokeTrig;
               emit(`        if ${piVar} < ${ptsVar}.size():`);
               emit(`            ${ptsVar}.resize(${piVar})`);
               emit(`        if ${piVar} >= 2:`);
@@ -2169,6 +2277,53 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             batchVar = name('seg_batch_', 'pts');
             emit(`var ${batchVar} := PackedVector2Array()`);
           }
+          const loopEff = loopEffects(a.do.blocks);
+          const savedHoistedLists = hoistedLists;
+          hoistedLists = new Map();
+          if (!willYield && !loopEff.unsafe) {
+            for (const [lid, entry] of savedHoistedLists) {
+              hoistedLists.set(lid, { arrVar: entry.arrVar, lenVar: loopEff.listsResized.has(lid) ? null : entry.lenVar });
+            }
+            const usedLists = new Map<string, any>();
+            const seenListProcs = new Set<string>();
+            const scanListRefs = (node: any, cDepth: number) => {
+              if (!node || typeof node !== 'object') return;
+              if (Array.isArray(node)) { for (const c of node) scanListRefs(c, cDepth); return; }
+              const op = node.opcode;
+              if (op === 'list.get' || op === 'list.length' || op === 'list.replace') {
+                const lv = node.inputs?.list;
+                if (lv && lv.id != null && !usedLists.has(String(lv.id))) usedLists.set(String(lv.id), lv);
+              } else if (op === 'procedures.call' && cDepth < MAX_INLINE_DEPTH) {
+                const v = node.inputs?.variant;
+                const cp = v ? procs.get(v) : null;
+                if (cp && !seenListProcs.has(v) && canInlineProc(cp, '')) {
+                  seenListProcs.add(v);
+                  scanListRefs(cp.body, cDepth + 1);
+                }
+              }
+              if (node.inputs) {
+                for (const [k, child] of Object.entries(node.inputs)) {
+                  if (k !== 'variable' && k !== 'list') scanListRefs(child, cDepth);
+                }
+              }
+            };
+            if (b.opcode === 'control.while') scanListRefs(a.condition, 0);
+            scanListRefs(a.do.blocks, 0);
+            for (const [lid, lv] of usedLists) {
+              const existing = hoistedLists.get(lid);
+              let arrVar = existing?.arrVar;
+              let lenVar = existing?.lenVar ?? null;
+              if (!arrVar) {
+                arrVar = name('_la_', 'list');
+                emit(`var ${arrVar}: Array = ${ref(lv)}`);
+              }
+              if (!lenVar && !loopEff.listsResized.has(lid)) {
+                lenVar = name('_ln_', 'len');
+                emit(`var ${lenVar}: float = float(${arrVar}.size()) + 1.0`);
+              }
+              hoistedLists.set(lid, { arrVar, lenVar });
+            }
+          }
             const hoists = hoistLoopInvariants(a.do.blocks, willYield);
             const savedTemps = loopTemps;
             loopTemps = new Map(savedTemps);
@@ -2182,7 +2337,6 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               if (isStr) tempString.add(temp);
               loopTemps.set(hoist.key, temp);
             }
-          const loopEff = loopEffects(a.do.blocks);
           // Hoist loop-invariant variable trig syncs needed by inlineable callees inside the loop.
           if (!willYield && !loopEff.unsafe) {
             const seenVariants = new Set<string>();
@@ -2314,10 +2468,13 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
             emit('    ' + finish());
           }
           if (batchVar) emit(`pen_draw_segments(${batchVar})`);
+            hoistedLists = savedHoistedLists;
             loopTemps = savedTemps;
           break;
         }
         case 'control.for': {
+            const savedHoistedListsFor = hoistedLists;
+            hoistedLists = new Map();
             const hoists = hoistLoopInvariants(a.do.blocks, Boolean(b.yields));
             const savedTemps = loopTemps;
             loopTemps = new Map(savedTemps);
@@ -2355,6 +2512,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           stack(a.do.blocks,depth+1);
           knownFloatVars.clear();
           if (b.yields) { emit('    '+yieldCode); emit('    if _ctx.stopped: '+finish()); }
+            hoistedLists = savedHoistedListsFor;
             loopTemps = savedTemps;
           break;
         }
@@ -2404,7 +2562,7 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
               emit(`var ${jobs}: Array = []`);
               emit(`clock.events.${signal}.emit(${jobs})`);
               emit(`await clock.wait_threads(_ctx, ${jobs})`);
-            }else emit(`clock.events.${signal}.emit([])`);
+            }else emit(`clock.events.${signal}.emit(clock._discard_jobs)`);
           }else{
             const sender=broadcasts?'clock.events.send':'clock.broadcast_message';
             const call=`${sender}(${expr(a.broadcast)})`;
@@ -2491,13 +2649,21 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
           break;
         case 'list.replace':
           if (readability.collapseCasts && isStaticFloat(a.index, true) && !containsReporter(b)) {
-            const lstRef = ref(a.list);
-            const idxRaw = expr(a.index);
-            const idxVar = /^[A-Za-z_][A-Za-z0-9_]*$/.test(idxRaw) ? idxRaw : freeze(idxRaw, 'float');
+            const arr = listArrExpr(a.list);
+            const h = hoistedLists.get(String(a.list.id));
+            const kc = constFiniteNum(a.index);
             const valStr = expr(a.item);
-            emit(`if ${idxVar} >= 1.0 and ${idxVar} < float(${lstRef}.size()) + 1.0: ${lstRef}[floori(${idxVar}) - 1] = ${valStr}`);
+            if (kc !== null && Number.isInteger(kc) && kc >= 1 && kc < 2147483647) {
+              if (h?.lenVar) emit(`if ${kc}.0 < ${h.lenVar}: ${arr}[${kc - 1}] = ${valStr}`);
+              else emit(`if ${arr}.size() >= ${kc}: ${arr}[${kc - 1}] = ${valStr}`);
+            } else {
+              const idxRaw = expr(a.index);
+              const idxVar = /^[A-Za-z_][A-Za-z0-9_]*$/.test(idxRaw) ? idxRaw : freeze(idxRaw, 'float');
+              const lenExpr = h?.lenVar ?? `float(${arr}.size()) + 1.0`;
+              emit(`if ${idxVar} >= 1.0 and ${idxVar} < ${lenExpr}: ${arr}[floori(${idxVar}) - 1] = ${valStr}`);
+            }
           } else {
-            emit(`list_replace(${ref(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
+            emit(`list_replace(${listArrExpr(a.list)}, ${expr(a.index)}, ${expr(a.item)})`);
           }
           break;
         case 'motion.changeX':
@@ -3333,7 +3499,19 @@ function actor(t, locals, globals, errors, profile, probe = false, kernels: Map<
       }
       if (kind === 'broadcast') {
         lines.push(`const _BROADCAST_KEYS: Array = [${[...grouped.keys()].map((k) => literal(k)).join(', ')}]`, '');
+        lines.push(`var _broadcast_handlers_cache: Dictionary`, '');
         lines.push(`func get_broadcast_keys() -> Array:`, `    return _BROADCAST_KEYS`, '');
+        lines.push(`func get_broadcast_handlers() -> Dictionary:`, `    if _broadcast_handlers_cache.is_empty():`, `        _broadcast_handlers_cache = {`);
+        for (const [key, list] of grouped) {
+          const entries = list.map(([site, fn]) => {
+            const cb = broadcasts ? fn : `Callable(self, ${quote(fn)})`;
+            const isSync = syncHatFns.has(fn) ? 'true' : 'false';
+            const isStepper = !syncHatFns.has(fn) && stepperHatFns.has(fn) ? 'true' : 'false';
+            return `[${quote(site)}, ${cb}, ${isSync}, ${isStepper}]`;
+          }).join(', ');
+          lines.push(`            ${literal(key)}: [${entries}],`);
+        }
+        lines.push(`        }`, `    return _broadcast_handlers_cache`, '');
         lines.push(`func enqueue_broadcast(message: String, jobs: Array) -> void:`, '    match message:');
         for (const [key, list] of grouped) {
           lines.push(`        ${literal(key)}:`, '            var job: Variant');

@@ -229,7 +229,9 @@ var heading: float = 90.0
 var size_percent: float = 100.0
 var style: String = "all around"
 var _costume_indices := {}
-var _stamp_meta := {}
+var _stamp_meta_list: Array = []
+var _last_stamp_idx := -1
+var _last_stamp_meta: Array = []
 var _size_cache_costume := -1
 var _size_cache_input := NAN
 var _size_cache_output := NAN
@@ -245,7 +247,9 @@ var outfits: Array = []:
 	set(value):
 		outfits = value
 		_costume_indices.clear()
-		_stamp_meta.clear()
+		_stamp_meta_list.clear()
+		_last_stamp_idx = -1
+		_last_stamp_meta = []
 		_size_cache_costume = -1
 		_cached_max_r_costume = -1
 		_ref_valid = false
@@ -459,11 +463,11 @@ func set_pose(x: float, y: float, angle: float, percent: float, costume_val: Var
 			set_sprite_size(percent)
 	else:
 		size_percent = percent
-	if not outfits.is_empty():
+	if known_index >= 0 and costume == known_index:
+		pass
+	elif not outfits.is_empty():
 		if costume_val is String:
-			if known_index >= 0 and costume == known_index:
-				pass
-			elif known_index >= 0 and known_index < outfits.size() and outfits[known_index][4] == costume_val:
+			if known_index >= 0 and known_index < outfits.size() and outfits[known_index][4] == costume_val:
 				costume = known_index
 			elif costume < 0 or costume >= outfits.size() or outfits[costume][4] != costume_val:
 				var named: int = _costume_index(costume_val)
@@ -669,8 +673,14 @@ func pen_legacy(value: float, hue: bool, relative: bool) -> void:
 	_ensure_pen().set_legacy(value, hue, relative)
 
 func _get_stamp_meta(idx: int) -> Array:
-	if _stamp_meta.has(idx):
-		return _stamp_meta[idx]
+	if idx == _last_stamp_idx:
+		return _last_stamp_meta
+	if idx >= 0 and idx < _stamp_meta_list.size():
+		var cached: Variant = _stamp_meta_list[idx]
+		if cached != null:
+			_last_stamp_idx = idx
+			_last_stamp_meta = cached
+			return cached
 	var tex: Texture2D = costume_texture(idx)
 	if tex == null:
 		return []
@@ -680,7 +690,11 @@ func _get_stamp_meta(idx: int) -> Array:
 	var inv_res := 1.0 / float(outfit[3])
 	var max_r := Vector2(absf(base_off.x) + tex_size.x * 0.5, absf(base_off.y) + tex_size.y * 0.5).length()
 	var entry := [tex, tex_size, base_off, inv_res, max_r]
-	_stamp_meta[idx] = entry
+	if _stamp_meta_list.size() <= idx:
+		_stamp_meta_list.resize(outfits.size())
+	_stamp_meta_list[idx] = entry
+	_last_stamp_idx = idx
+	_last_stamp_meta = entry
 	return entry
 
 var _cached_max_r_costume: int = -1
@@ -703,14 +717,17 @@ func pen_stamp() -> void:
 	if pen == null:
 		pen = clock.get_pen()
 	if pen.cpu_ink == null and not pen.trace_enabled and sprite != null and not outfits.is_empty():
-		var meta := _get_stamp_meta(costume)
+		var meta: Array = _last_stamp_meta if costume == _last_stamp_idx else _get_stamp_meta(costume)
 		if meta.is_empty():
 			return
 		var ghost_alpha: float = sprite._ghost_alpha
 		if ghost_alpha <= 0.0:
 			pen.has_ink = true
-			pen._invalidate_gpu_cache()
-			clock.mark_redraw(true)
+			pen.gpu_dirty = true
+			pen.pen_rev += 1
+			if not pen.patch_cache_key.is_empty():
+				pen.patch_cache_key.clear()
+			clock.redraw_requested = true
 			return
 		var pos := Vector2(clock.stage_width * 0.5 + scratch_x, clock.stage_height * 0.5 - scratch_y)
 		var sc: float = size_percent * 0.01 * float(meta[3])
@@ -733,8 +750,20 @@ func pen_stamp() -> void:
 		else:
 			shader_params = _EMPTY_PARAMS
 		var aabb_r: float = float(meta[4]) * absf(sc) + 2.0
-		pen.stamp_direct(meta[0], xf, off, sprite.centered, flip_h_val, sprite.flip_v, ghost_alpha, shader_params, aabb_r)
-		clock.mark_redraw(true)
+		pen.has_ink = true
+		pen.gpu_dirty = true
+		pen.pen_rev += 1
+		if not pen.patch_cache_key.is_empty():
+			pen.patch_cache_key.clear()
+		if not pen.headless:
+			pen.pending.append([1, meta[0], xf, off, sprite.centered, flip_h_val, sprite.flip_v, ghost_alpha, shader_params, aabb_r])
+		elif pen.analytic_enabled and pen.analytic_valid:
+			if pen.analytic_flushed.size() >= pen.ANALYTIC_MAX_OPS:
+				pen.analytic_valid = false
+				pen.analytic_flushed.clear()
+			else:
+				pen.analytic_flushed.append([1, meta[0], xf, off, sprite.centered, flip_h_val, sprite.flip_v, ghost_alpha, shader_params, aabb_r])
+		clock.redraw_requested = true
 		return
 	_ensure_pen().stamp(self)
 
@@ -807,6 +836,69 @@ func pen_draw_segments(segments: PackedVector2Array) -> void:
 	var last := segments[n - 1]
 	scratch_x = last.x
 	scratch_y = last.y
+	var pc := pen_comp
+	if pc != null:
+		pc.pen_is_down = false
+		var pen = clock.pen
+		if pen != null and not pen.headless and pen.cpu_ink == null and not pen.trace_enabled and pc.pen_ink.a >= 1.0:
+			var diam: float = pc.pen_diameter
+			var ink: Color = pc.pen_ink
+			var off := 0.5 if diam == 1.0 or diam == 3.0 else 0.0
+			var ox: float = pen.stage_width * 0.5 + off
+			var oy: float = pen.stage_height * 0.5 - off
+			var all_aligned := true
+			var k := 0
+			while k + 1 < n:
+				var a := segments[k]
+				var b := segments[k + 1]
+				if a.x != b.x and a.y != b.y:
+					all_aligned = false
+					break
+				k += 2
+			var shifted := PackedVector2Array()
+			var x0 := INF
+			var y0 := INF
+			var x1 := -INF
+			var y1 := -INF
+			if all_aligned:
+				shifted.resize(n)
+				for idx in n:
+					var s := segments[idx]
+					var pt := Vector2(s.x + ox, oy - s.y)
+					shifted[idx] = pt
+					if pt.x < x0: x0 = pt.x
+					if pt.y < y0: y0 = pt.y
+					if pt.x > x1: x1 = pt.x
+					if pt.y > y1: y1 = pt.y
+			else:
+				var j := 0
+				while j + 1 < n:
+					var a := segments[j]
+					var b := segments[j + 1]
+					var p0 := Vector2(a.x + ox, oy - a.y)
+					var p1 := Vector2(b.x + ox, oy - b.y)
+					if a.x != b.x and a.y != b.y:
+						shifted.append(p0)
+						shifted.append(p0)
+					shifted.append(p0)
+					shifted.append(p1)
+					if p0.x < x0: x0 = p0.x
+					if p0.y < y0: y0 = p0.y
+					if p0.x > x1: x1 = p0.x
+					if p0.y > y1: y1 = p0.y
+					if p1.x < x0: x0 = p1.x
+					if p1.y < y0: y0 = p1.y
+					if p1.x > x1: x1 = p1.x
+					if p1.y > y1: y1 = p1.y
+					j += 2
+			pen.has_ink = true
+			pen.gpu_dirty = true
+			pen.pen_rev += 1
+			if not pen.patch_cache_key.is_empty():
+				pen.patch_cache_key.clear()
+			pen.pending.append([2, shifted, diam, ink, x0, y0, x1, y1])
+			clock.redraw_requested = true
+			return
 	_ensure_pen().draw_segments(self, segments)
 
 func set_sound_effect(effect: String, value: float, relative: bool) -> void:
@@ -830,6 +922,9 @@ func set_sound_volume(value: float, relative: bool) -> void:
 
 func get_broadcast_keys() -> Array:
 	return []
+
+func get_broadcast_handlers() -> Dictionary:
+	return {}
 
 func has_poll_hats() -> bool:
 	return false

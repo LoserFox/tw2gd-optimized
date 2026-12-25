@@ -102,8 +102,10 @@ func _observe() -> void:
 		if pen:
 			pen.trace_events.clear()
 
+var redraw_requested := false
+
 func mark_redraw(_force := false) -> void:
-	pass
+	redraw_requested = true
 
 func get_pen():
 	if not pen:

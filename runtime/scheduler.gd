@@ -26,12 +26,13 @@ var _reversed_dirty := true
 var _bcast_dirty := true
 var _bcast_dirty_keys: Dictionary = {}
 var _bcast_by_msg: Dictionary = {}
+var _bcast_multi: Dictionary = {}
+var _discard_jobs: Array = []
 var _poll_dirty := true
 var _poll_actors: Array = []
 var _scene_cache: Dictionary = {}
 var _thread_pool: Array[ScriptThread] = []
 var current_thread: ScriptThread
-var redraw_requested := false
 var clone_count := 0
 var work_started := 0
 var edge_polling := false
@@ -168,28 +169,63 @@ func _step(job: ScriptThread) -> bool:
 
 func _rebuild_bcast() -> void:
 	_bcast_by_msg.clear()
+	_bcast_multi.clear()
 	_bcast_dirty_keys.clear()
+	var actor_counts: Dictionary = {}
 	for i in range(executable_actors.size() - 1, -1, -1):
 		var actor = executable_actors[i]
-		var keys: Array = actor.get_broadcast_keys()
-		for k in keys:
-			var arr = _bcast_by_msg.get(k)
-			if arr == null:
-				_bcast_by_msg[k] = [actor]
-			else:
-				arr.append(actor)
+		var handlers: Dictionary = actor.get_broadcast_handlers()
+		if not handlers.is_empty():
+			for k in handlers:
+				var arr = _bcast_by_msg.get(k)
+				if arr == null:
+					arr = []
+					_bcast_by_msg[k] = arr
+				var list: Array = handlers[k]
+				for h in list:
+					arr.append([actor, h[0], h[1], h[2], h[3]])
+				var c: int = actor_counts.get(k, 0) + 1
+				actor_counts[k] = c
+				if c > 1:
+					_bcast_multi[k] = true
+		else:
+			var keys: Array = actor.get_broadcast_keys()
+			for k in keys:
+				var arr = _bcast_by_msg.get(k)
+				if arr == null:
+					arr = []
+					_bcast_by_msg[k] = arr
+				arr.append([actor])
+				var c: int = actor_counts.get(k, 0) + 1
+				actor_counts[k] = c
+				if c > 1:
+					_bcast_multi[k] = true
 	_bcast_dirty = false
 
 func _rebuild_bcast_key(message: String) -> void:
 	var arr: Array = []
+	var count := 0
 	for i in range(executable_actors.size() - 1, -1, -1):
 		var actor = executable_actors[i]
-		if actor.get_broadcast_keys().has(message):
-			arr.append(actor)
+		var handlers: Dictionary = actor.get_broadcast_handlers()
+		if not handlers.is_empty():
+			var list: Variant = handlers.get(message)
+			if list != null:
+				count += 1
+				for h in list:
+					arr.append([actor, h[0], h[1], h[2], h[3]])
+		elif actor.get_broadcast_keys().has(message):
+			count += 1
+			arr.append([actor])
 	if arr.is_empty():
 		_bcast_by_msg.erase(message)
+		_bcast_multi.erase(message)
 	else:
 		_bcast_by_msg[message] = arr
+		if count > 1:
+			_bcast_multi[message] = true
+		else:
+			_bcast_multi.erase(message)
 	_bcast_dirty_keys.erase(message)
 
 func _rebuild_poll() -> void:
@@ -380,13 +416,19 @@ func _dispatch_broadcast(jobs: Array, message: String) -> void:
 	# enqueuing preserves front/back layer order, clone and restart behavior.
 	if _bcast_dirty:
 		_rebuild_bcast()
-	elif _bcast_dirty_keys.has(message):
+	elif not _bcast_dirty_keys.is_empty() and _bcast_dirty_keys.has(message):
 		_rebuild_bcast_key(message)
-	var targets = _bcast_by_msg.get(message)
+	var targets: Variant = _bcast_by_msg.get(message)
 	if targets == null:
 		return
-	for actor in targets:
-		actor.enqueue_broadcast(message, jobs)
+	var collect := not is_same(jobs, _discard_jobs)
+	for entry in targets:
+		if entry.size() == 5:
+			var job = enqueue(entry[0], entry[1], entry[2], true, entry[3], entry[4])
+			if collect and job != null:
+				jobs.append(job)
+		else:
+			entry[0].enqueue_broadcast(message, jobs)
 
 func trigger_key(key: String) -> void:
 	for actor in _reverse_actors():
@@ -446,15 +488,20 @@ func remove_clone(actor: Node, job) -> void:
 	_sync_layers(actor)
 	mark_redraw()
 
-func _sync_layers(changed_actor = null) -> void:
+func _sync_layers(changed_actor = null, membership_changed := true) -> void:
 	_layers_dirty = true
 	_reversed_dirty = true
 	if changed_actor == null:
 		_bcast_dirty = true
 	elif not _bcast_dirty:
 		var keys: Array = changed_actor.get_broadcast_keys()
-		for k in keys:
-			_bcast_dirty_keys[k] = true
+		if membership_changed:
+			for k in keys:
+				_bcast_dirty_keys[k] = true
+		else:
+			for k in keys:
+				if _bcast_multi.has(k) and not _bcast_dirty_keys.has(k):
+					_bcast_dirty_keys[k] = true
 	if changed_actor == null or changed_actor.has_poll_hats():
 		_poll_dirty = true
 
@@ -489,7 +536,7 @@ func move_layer(actor, front: bool) -> void:
 			return
 		executable_actors.erase(actor)
 		executable_actors.insert(1, actor)
-	_sync_layers(actor)
+	_sync_layers(actor, false)
 	mark_redraw()
 
 func move_layers(actor, count: float) -> void:
@@ -498,7 +545,7 @@ func move_layers(actor, count: float) -> void:
 	var previous := executable_actors.find(actor)
 	executable_actors.erase(actor)
 	executable_actors.insert(clampi(previous+int(count),1,executable_actors.size()),actor)
-	_sync_layers(actor)
+	_sync_layers(actor, false)
 	mark_redraw()
 
 func warp_stuck() -> bool:
