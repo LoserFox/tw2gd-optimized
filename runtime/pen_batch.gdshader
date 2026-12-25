@@ -38,7 +38,7 @@ void vertex() {
 }
 
 void fragment() {
-	if (v_uv.x < 0.0) {
+	if (v_uv.x < 0.0 || v_uv.y < 0.000732421875) {
 		COLOR = v_color;
 	} else {
 		vec4 texel = texture(TEXTURE, v_uv);

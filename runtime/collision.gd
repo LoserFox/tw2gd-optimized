@@ -11,6 +11,8 @@ static var _poly_cache: Dictionary = {}
 static var _shape_cache: Dictionary = {}
 static var _tex_summary_cache: Dictionary = {}
 static var _actor_pts_cache: Dictionary = {}
+static var _ana_covered := PackedByteArray()
+static var _ana_uncertain := PackedByteArray()
 const ANALYTIC_MAX_TEX_PIXELS := 262144
 const ANALYTIC_MARGIN := 1.25
 
@@ -1276,23 +1278,22 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 	var ay_i := floori(actor.scratch_y)
 	var ax_f: float = actor.scratch_x - float(ax_i)
 	var ay_f: float = actor.scratch_y - float(ay_i)
-	var shape_key := [act_tex_id, actor.heading, actor.size_percent, actor.style, ax_f, ay_f, own.size]
 	var act_id: int = actor.get_instance_id()
 	var cached_entry: Variant = _actor_pts_cache.get(act_id)
-	if cached_entry != null and cached_entry[0] == shape_key:
-		var dx := ax_i - int(cached_entry[1])
-		var dy := ay_i - int(cached_entry[2])
-		if dx == int(cached_entry[4]) and dy == int(cached_entry[5]):
-			actor_pts = cached_entry[6]
+	if cached_entry != null and int(cached_entry[0]) == act_tex_id and float(cached_entry[1]) == actor.heading and float(cached_entry[2]) == actor.size_percent and cached_entry[3] == actor.style and float(cached_entry[4]) == ax_f and float(cached_entry[5]) == ay_f and cached_entry[6] == own.size:
+		var dx := ax_i - int(cached_entry[7])
+		var dy := ay_i - int(cached_entry[8])
+		if dx == int(cached_entry[10]) and dy == int(cached_entry[11]):
+			actor_pts = cached_entry[12]
 		else:
-			var base_pts: Array[Vector2] = cached_entry[3]
+			var base_pts: Array[Vector2] = cached_entry[9]
 			var shift := Vector2(float(dx), float(-dy))
 			actor_pts.resize(base_pts.size())
 			for bp_i in base_pts.size():
 				actor_pts[bp_i] = base_pts[bp_i] + shift
-			cached_entry[4] = dx
-			cached_entry[5] = dy
-			cached_entry[6] = actor_pts
+			cached_entry[10] = dx
+			cached_entry[11] = dy
+			cached_entry[12] = actor_pts
 	else:
 		var act_sum := _tex_color_summary(actor.texture)
 		var act_inv := make_inverse(matrix(actor))
@@ -1338,15 +1339,19 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 						actor_pts.append(Vector2(x + 0.5, y + 0.5))
 		if _actor_pts_cache.size() > 64:
 			_actor_pts_cache.clear()
-		_actor_pts_cache[act_id] = [shape_key, ax_i, ay_i, actor_pts, 0, 0, actor_pts]
+		_actor_pts_cache[act_id] = [act_tex_id, actor.heading, actor.size_percent, actor.style, ax_f, ay_f, own.size, ax_i, ay_i, actor_pts, 0, 0, actor_pts]
 	if actor_pts.is_empty():
 		clock.analytic_hits += 1
 		return results
 	var pt_count := actor_pts.size()
-	var covered := PackedByteArray()
-	covered.resize(pt_count)
-	var uncertain_occl := PackedByteArray()
-	uncertain_occl.resize(pt_count)
+	if _ana_covered.size() < pt_count:
+		_ana_covered.resize(pt_count)
+		_ana_uncertain.resize(pt_count)
+	var covered := _ana_covered
+	var uncertain_occl := _ana_uncertain
+	for _zi in pt_count:
+		covered[_zi] = 0
+		uncertain_occl[_zi] = 0
 	var semi_state: Array = []
 	var uncovered_count := pt_count
 	var remaining_keys := target_key_set.duplicate()
@@ -1415,16 +1420,29 @@ static func _touching_colors_analytic(actor, targets: Array, has_mask: bool, own
 						return null
 					continue
 				# Stroke (kind == 0) or batched segments (kind == 2).
-				var diam: float = cmd[3] if kind == 0 else cmd[2]
-				var ink: Color = cmd[4] if kind == 0 else cmd[3]
-				var op_radius := diam * 0.5
-				var pad := op_radius + 2.0
+				var diam: float
+				var ink: Color
+				var op_radius: float
+				var pad: float
 				var seg_count := 1
 				var segs: PackedVector2Array
-				if kind == 2:
+				if kind == 0:
+					diam = cmd[3]
+					op_radius = diam * 0.5
+					pad = op_radius + 2.0
+					var sp0: Vector2 = cmd[1]
+					var sp1: Vector2 = cmd[2]
+					if maxf(sp0.x, sp1.x) + pad < own_x0 or minf(sp0.x, sp1.x) - pad > own_x1 or maxf(sp0.y, sp1.y) + pad < own_y0 or minf(sp0.y, sp1.y) - pad > own_y1:
+						continue
+					ink = cmd[4]
+				else:
+					diam = cmd[2]
+					op_radius = diam * 0.5
+					pad = op_radius + 2.0
 					if cmd.size() > 7:
 						if cmd[6] + pad < own_x0 or cmd[4] - pad > own_x1 or cmd[7] + pad < own_y0 or cmd[5] - pad > own_y1:
 							continue
+					ink = cmd[3]
 					segs = cmd[1]
 					seg_count = segs.size() >> 1
 				var color_parsed := false
@@ -1604,8 +1622,8 @@ static func touching_colors(actor, targets: Array, mask_value: Variant = null) -
 	if clock.get("_layers_dirty") == true:
 		clock.flush_layers()
 	prepare_actor(actor)
-	var mask := rgb(mask_value)
 	var has_mask := not is_same(mask_value, null)
+	var mask := rgb(mask_value) if has_mask else Vector3i.ZERO
 	var own := query_bounds(actor)
 	if not own.has_area():
 		return results

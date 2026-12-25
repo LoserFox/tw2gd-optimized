@@ -16,10 +16,12 @@ class ScriptThread extends RefCounted:
 	var deadline := 0
 	var waiting: Array = []
 	var fuel := 2000000
+	var by_site: Dictionary
 
 var events = null
 var threads: Array = []
 var _thread_index: Dictionary = {}
+var _dead_hint := 2147483647
 var executable_actors: Array = []
 var _reversed_actors: Array = []
 var _reversed_dirty := true
@@ -107,6 +109,7 @@ func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sy
 						return null
 				else:
 					var job := _acquire_thread(actor, site, callback, is_sync, is_stepper)
+					job.by_site = by_site
 					previous.restarted = true
 					if previous != current_thread:
 						cancel_thread(previous)
@@ -118,12 +121,14 @@ func enqueue(actor: Node, site: String, callback: Callable, restart: bool, is_sy
 	if by_site == null:
 		by_site = {}
 		_thread_index[actor] = by_site
+	job.by_site = by_site
 	by_site[site] = new_idx
 	return job
 
 func _run_thread(job: ScriptThread) -> void:
 	await job.callback.call(job)
 	job.state = 5
+	_dead_hint = 0
 	job.waiting.clear()
 
 func active(job: ScriptThread) -> bool:
@@ -269,12 +274,16 @@ func run_frame() -> void:
 								job.state = 2
 						else:
 							job.state = 5
+							if i < _dead_hint:
+								_dead_hint = i
 							if not job.waiting.is_empty():
 								job.waiting.clear()
 					elif old_state == 0:
 						if job.is_sync:
 							job.callback.call(job)
 							job.state = 5
+							if i < _dead_hint:
+								_dead_hint = i
 							if not job.waiting.is_empty():
 								job.waiting.clear()
 						else:
@@ -285,6 +294,12 @@ func run_frame() -> void:
 					stepped = true
 				elif (old_state == 3 and frame >= job.deadline) or (old_state == 4 and _joined(job)):
 					stepped = _step(job) or stepped
+					if job.state == 5 or job.restarted or job.stopped:
+						if i < _dead_hint:
+							_dead_hint = i
+			else:
+				if i < _dead_hint:
+					_dead_hint = i
 			i += 1
 		# stop-all replaces the VM thread array. The old iteration still
 		# finishes this sweep, and may enqueue new threads in the replacement.
@@ -292,31 +307,35 @@ func run_frame() -> void:
 			for orphan in sweep:
 				if active(orphan):
 					cancel_thread(orphan)
-		var write := 0
+			_dead_hint = 0
 		var n_threads := threads.size()
-		for read_idx in n_threads:
-			var job: ScriptThread = threads[read_idx]
-			if job != null and job.state != 5 and not job.restarted and not job.stopped:
-				if write != read_idx:
-					threads[write] = job
-					var by_site: Variant = _thread_index.get(job.actor)
-					if by_site != null and by_site.get(job.site, -1) == read_idx:
-						by_site[job.site] = write
-				write += 1
-			else:
-				if job != null:
-					var by_site: Variant = _thread_index.get(job.actor)
-					if by_site != null and by_site.get(job.site, -1) == read_idx:
-						by_site.erase(job.site)
-					threads[read_idx] = null
-					if (job.is_sync or job.is_stepper) and _thread_pool.size() < 64 and job.get_reference_count() == 1:
-						job.actor = null
-						job.callback = Callable()
-						if not job.waiting.is_empty():
-							job.waiting.clear()
-						_thread_pool.append(job)
-		if write != n_threads:
-			threads.resize(write)
+		if _dead_hint < n_threads:
+			var write := _dead_hint
+			for read_idx in range(_dead_hint, n_threads):
+				var job: ScriptThread = threads[read_idx]
+				if job != null and job.state != 5 and not job.restarted and not job.stopped:
+					if write != read_idx:
+						threads[write] = job
+						var by_site: Dictionary = job.by_site
+						if by_site.get(job.site, -1) == read_idx:
+							by_site[job.site] = write
+					write += 1
+				else:
+					if job != null:
+						var by_site: Dictionary = job.by_site
+						if by_site.get(job.site, -1) == read_idx:
+							by_site.erase(job.site)
+						threads[read_idx] = null
+						if (job.is_sync or job.is_stepper) and _thread_pool.size() < 64 and job.get_reference_count() == 1:
+							job.actor = null
+							job.callback = Callable()
+							job.by_site = {}
+							if not job.waiting.is_empty():
+								job.waiting.clear()
+							_thread_pool.append(job)
+			if write != n_threads:
+				threads.resize(write)
+		_dead_hint = 2147483647
 		rounds += 1
 		if not stepped or redraw_requested or Time.get_ticks_usec() - started >= 750000.0 / Engine.physics_ticks_per_second or rounds >= 10000:
 			break
@@ -324,11 +343,13 @@ func run_frame() -> void:
 func yield_thread(job: ScriptThread) -> void:
 	if not active(job):
 		job.stopped = true
+		_dead_hint = 0
 		return
 	job.state = 2
 	await job.wake
 	if job.restarted:
 		job.stopped = true
+		_dead_hint = 0
 
 func sleep_thread(job: ScriptThread, seconds: float) -> void:
 	job.deadline = frame + maxi(1, ceili(seconds * Engine.physics_ticks_per_second))
@@ -338,6 +359,7 @@ func sleep_thread(job: ScriptThread, seconds: float) -> void:
 func wait_thread_seconds(job: ScriptThread, seconds: float, warp := false) -> void:
 	if not active(job):
 		job.stopped = true
+		_dead_hint = 0
 		return
 	if warp and seconds <= 0.0:
 		mark_redraw(true)
@@ -348,11 +370,13 @@ func wait_thread_seconds(job: ScriptThread, seconds: float, warp := false) -> vo
 	await job.wake
 	if job.restarted:
 		job.stopped = true
+		_dead_hint = 0
 
 func wait_threads(job: ScriptThread, others: Array) -> void:
 	job.waiting = others
 	if not active(job):
 		job.stopped = true
+		_dead_hint = 0
 		return
 	if _joined(job):
 		return
@@ -361,6 +385,7 @@ func wait_threads(job: ScriptThread, others: Array) -> void:
 	job.waiting.clear()
 	if job.restarted:
 		job.stopped = true
+		_dead_hint = 0
 
 func consume_fuel(job: ScriptThread) -> bool:
 	job.fuel -= 1
@@ -372,11 +397,13 @@ func consume_fuel(job: ScriptThread) -> bool:
 func exhaust_fuel(job: ScriptThread) -> void:
 	push_error("Synchronous Warp loop exceeded the safety instruction budget")
 	job.stopped = true
+	_dead_hint = 0
 
 func cancel_thread(job: ScriptThread) -> void:
 	var previous := job.state
 	job.stopped = true
 	job.state = 5
+	_dead_hint = 0
 	# Unwind suspended GDScript continuations; generated code checks the
 	# cancellation immediately after every scheduler await.
 	if previous == 6:

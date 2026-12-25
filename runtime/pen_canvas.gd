@@ -57,6 +57,8 @@ const ATLAS_MAX_DIM := 1024
 const ATLAS_PAD := 1
 const MAX_PARAM_SLOTS := 256
 const STROKE_UV := Vector2(-1.0, -1.0)
+const STROKE_SRC_RECT := Rect2(0.0, 0.0, 1.0, 1.0)
+const STROKE_UNIT_RECT := Rect2(0.0, -1.0, 1.0, 2.0)
 const CAP_SEGMENTS := 12
 const DOT_SEGMENTS := 16
 const DOT8_SEGMENTS := 8
@@ -65,7 +67,7 @@ var atlas_image: Image
 var atlas_texture: ImageTexture
 var atlas_entries: Dictionary = {}
 var atlas_x := 0
-var atlas_y := 0
+var atlas_y := 2
 var atlas_row_h := 0
 var atlas_dirty := false
 var atlas_full_this_frame := false
@@ -78,6 +80,10 @@ var param_count := 0
 var param_dirty := false
 var _param_cache := PackedColorArray()
 var _slot_colors := PackedColorArray()
+var _last_p_hue := 0.0
+var _last_p_bri := 0.0
+var _last_p_alpha := 1.0
+var _last_p_slot := 0
 
 var b_pts := PackedVector2Array()
 var b_uvs := PackedVector2Array()
@@ -91,22 +97,52 @@ static var _dot_cos: PackedFloat32Array
 static var _dot_sin: PackedFloat32Array
 static var _dot8_cos: PackedFloat32Array
 static var _dot8_sin: PackedFloat32Array
+static var _dot_pts: PackedVector2Array
+static var _dot_uvs: PackedVector2Array
+static var _dot_idxs: PackedInt32Array
+static var _dot8_pts: PackedVector2Array
+static var _dot8_uvs: PackedVector2Array
+static var _dot8_idxs: PackedInt32Array
 
 static func _ensure_trig() -> void:
 	if _dot_cos.size() == DOT_SEGMENTS:
 		return
 	_dot_cos.resize(DOT_SEGMENTS)
 	_dot_sin.resize(DOT_SEGMENTS)
+	_dot_pts.resize(DOT_SEGMENTS)
+	_dot_uvs.resize(DOT_SEGMENTS)
 	for i in DOT_SEGMENTS:
 		var a := TAU * float(i) / float(DOT_SEGMENTS)
-		_dot_cos[i] = cos(a)
-		_dot_sin[i] = sin(a)
+		var c := cos(a)
+		var s := sin(a)
+		_dot_cos[i] = c
+		_dot_sin[i] = s
+		_dot_pts[i] = Vector2(c, s)
+		_dot_uvs[i] = STROKE_UV
+	_dot_idxs.resize((DOT_SEGMENTS - 2) * 3)
+	for i in (DOT_SEGMENTS - 2):
+		var k := i * 3
+		_dot_idxs[k] = 0
+		_dot_idxs[k + 1] = i + 1
+		_dot_idxs[k + 2] = i + 2
 	_dot8_cos.resize(DOT8_SEGMENTS)
 	_dot8_sin.resize(DOT8_SEGMENTS)
+	_dot8_pts.resize(DOT8_SEGMENTS)
+	_dot8_uvs.resize(DOT8_SEGMENTS)
 	for i in DOT8_SEGMENTS:
 		var a8 := TAU * float(i) / float(DOT8_SEGMENTS)
-		_dot8_cos[i] = cos(a8)
-		_dot8_sin[i] = sin(a8)
+		var c8 := cos(a8)
+		var s8 := sin(a8)
+		_dot8_cos[i] = c8
+		_dot8_sin[i] = s8
+		_dot8_pts[i] = Vector2(c8, s8)
+		_dot8_uvs[i] = STROKE_UV
+	_dot8_idxs.resize((DOT8_SEGMENTS - 2) * 3)
+	for i in (DOT8_SEGMENTS - 2):
+		var k8 := i * 3
+		_dot8_idxs[k8] = 0
+		_dot8_idxs[k8 + 1] = i + 1
+		_dot8_idxs[k8 + 2] = i + 2
 
 class StampSnapshot extends RefCounted:
 	var texture: Texture2D
@@ -261,18 +297,29 @@ func _atlas_lookup(tex: Texture2D) -> Variant:
 	var v1 := float(dst.y + th) * inv_s
 	var ftw := float(tw)
 	var fth := float(th)
-	# Packed [u0, v0, u1, v1, tw, th, -tw*0.5, -th*0.5] avoids secondary size lookups.
-	var entry := [u0, v0, u1, v1, ftw, fth, -ftw * 0.5, -fth * 0.5]
+	# Packed [u0, v0, u1, v1, tw, th, -tw*0.5, -th*0.5, src_rect] avoids secondary size lookups.
+	var entry := [u0, v0, u1, v1, ftw, fth, -ftw * 0.5, -fth * 0.5, Rect2(float(dst.x), float(dst.y), ftw, fth)]
 	atlas_entries[tex] = entry
 	return entry
 
 func _alloc_param_slot(hue_shift: float, brightness: float, ghost_alpha: float) -> int:
+	if hue_shift == _last_p_hue and brightness == _last_p_bri and ghost_alpha == _last_p_alpha:
+		return _last_p_slot
 	if hue_shift == 0.0 and brightness == 0.0 and ghost_alpha == 1.0:
+		_last_p_hue = 0.0
+		_last_p_bri = 0.0
+		_last_p_alpha = 1.0
+		_last_p_slot = 0
 		return 0
 	var key := Vector3(hue_shift, brightness, ghost_alpha)
 	var existing: Variant = param_map.get(key)
 	if existing != null:
-		return int(existing)
+		var slot_e: int = int(existing)
+		_last_p_hue = hue_shift
+		_last_p_bri = brightness
+		_last_p_alpha = ghost_alpha
+		_last_p_slot = slot_e
+		return slot_e
 	if param_count >= MAX_PARAM_SLOTS:
 		return -1
 	var slot := param_count
@@ -283,6 +330,10 @@ func _alloc_param_slot(hue_shift: float, brightness: float, ghost_alpha: float) 
 		_param_cache[slot] = c
 		param_image.set_pixel(slot, 0, c)
 		param_dirty = true
+	_last_p_hue = hue_shift
+	_last_p_bri = brightness
+	_last_p_alpha = ghost_alpha
+	_last_p_slot = slot
 	return slot
 
 func _invalidate_gpu_cache() -> void:
@@ -714,33 +765,125 @@ func _build_draw_list() -> void:
 	if pending.is_empty():
 		return
 	_ensure_batch_resources()
-	_batch_reset()
-	var est_cmds := pending.size()
-	if b_pts.size() < est_cmds * 4 or b_idxs.size() < est_cmds * 6:
-		_batch_ensure(est_cmds * 4, est_cmds * 6)
 	if param_count > MAX_PARAM_SLOTS - 16:
 		param_map.clear()
 		param_map[Vector3(0.0, 0.0, 1.0)] = 0
 		param_count = 1
+		_last_p_hue = 0.0
+		_last_p_bri = 0.0
+		_last_p_alpha = 1.0
+		_last_p_slot = 0
 	atlas_full_this_frame = false
 	var draw_order := 0
+	var batch_ci := RID()
+	var xf_is_identity := true
+	var atlas_rid: RID = atlas_texture.get_rid()
+	var mat_rid: RID = param_material.get_rid()
+	var empty_ints := PackedInt32Array()
+	var empty_floats := PackedFloat32Array()
 	for cmd in pending:
-		if cmd[0] == 0:
-			_batch_stroke(cmd[1], cmd[2], cmd[3], cmd[4])
-		elif cmd[0] == 2:
-			_batch_segments(cmd[1], cmd[2], cmd[3])
+		var kind: int = cmd[0]
+		if kind == 0:
+			if not batch_ci.is_valid():
+				batch_ci = _acquire_item(draw_order)
+				draw_order += 1
+				RenderingServer.canvas_item_set_material(batch_ci, mat_rid)
+				xf_is_identity = true
+			var start: Vector2 = cmd[1]
+			var finish: Vector2 = cmd[2]
+			var diameter: float = cmd[3]
+			var ink: Color = cmd[4]
+			var radius := diameter * 0.5
+			var dx := finish.x - start.x
+			var dy := finish.y - start.y
+			if absf(dx) < 1e-5 and absf(dy) < 1e-5:
+				RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D(Vector2(radius, 0.0), Vector2(0.0, radius), start))
+				xf_is_identity = false
+				if diameter <= 4.0:
+					RenderingServer.canvas_item_add_triangle_array(batch_ci, _dot8_idxs, _dot8_pts, PackedColorArray([ink]), _dot8_uvs, empty_ints, empty_floats, atlas_rid)
+				else:
+					RenderingServer.canvas_item_add_triangle_array(batch_ci, _dot_idxs, _dot_pts, PackedColorArray([ink]), _dot_uvs, empty_ints, empty_floats, atlas_rid)
+			elif start.y == finish.y:
+				if not xf_is_identity:
+					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
+					xf_is_identity = true
+				var x_lo := (start.x if start.x < finish.x else finish.x) - radius
+				var x_hi := (finish.x if start.x < finish.x else start.x) + radius
+				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(x_lo, start.y - radius, x_hi - x_lo, diameter), atlas_rid, STROKE_SRC_RECT, ink)
+			elif start.x == finish.x:
+				if not xf_is_identity:
+					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
+					xf_is_identity = true
+				var y_lo := (start.y if start.y < finish.y else finish.y) - radius
+				var y_hi := (finish.y if start.y < finish.y else start.y) + radius
+				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(start.x - radius, y_lo, diameter, y_hi - y_lo), atlas_rid, STROKE_SRC_RECT, ink)
+			else:
+				var inv_len := radius / sqrt(dx * dx + dy * dy)
+				RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D(Vector2(dx, dy), Vector2(-dy * inv_len, dx * inv_len), start))
+				xf_is_identity = false
+				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, STROKE_UNIT_RECT, atlas_rid, STROKE_SRC_RECT, ink)
+		elif kind == 2:
+			var segs: PackedVector2Array = cmd[1]
+			var n := segs.size()
+			if n < 2:
+				continue
+			if not batch_ci.is_valid():
+				batch_ci = _acquire_item(draw_order)
+				draw_order += 1
+				RenderingServer.canvas_item_set_material(batch_ci, mat_rid)
+				xf_is_identity = true
+			var diameter: float = cmd[2]
+			var ink: Color = cmd[3]
+			var radius := diameter * 0.5
+			var use8 := diameter <= 4.0
+			var dot_pts := _dot8_pts if use8 else _dot_pts
+			var dot_uvs := _dot8_uvs if use8 else _dot_uvs
+			var dot_idxs := _dot8_idxs if use8 else _dot_idxs
+			var dot_col: PackedColorArray
+			var i := 0
+			while i + 1 < n:
+				var start := segs[i]
+				var finish := segs[i + 1]
+				i += 2
+				var dx := finish.x - start.x
+				var dy := finish.y - start.y
+				if absf(dx) < 1e-5 and absf(dy) < 1e-5:
+					if dot_col.is_empty():
+						dot_col = PackedColorArray([ink])
+					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D(Vector2(radius, 0.0), Vector2(0.0, radius), start))
+					xf_is_identity = false
+					RenderingServer.canvas_item_add_triangle_array(batch_ci, dot_idxs, dot_pts, dot_col, dot_uvs, empty_ints, empty_floats, atlas_rid)
+				elif start.y == finish.y:
+					if not xf_is_identity:
+						RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
+						xf_is_identity = true
+					var x_lo := (start.x if start.x < finish.x else finish.x) - radius
+					var x_hi := (finish.x if start.x < finish.x else start.x) + radius
+					RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(x_lo, start.y - radius, x_hi - x_lo, diameter), atlas_rid, STROKE_SRC_RECT, ink)
+				elif start.x == finish.x:
+					if not xf_is_identity:
+						RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
+						xf_is_identity = true
+					var y_lo := (start.y if start.y < finish.y else finish.y) - radius
+					var y_hi := (finish.y if start.y < finish.y else start.y) + radius
+					RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(start.x - radius, y_lo, diameter, y_hi - y_lo), atlas_rid, STROKE_SRC_RECT, ink)
+				else:
+					var inv_len := radius / sqrt(dx * dx + dy * dy)
+					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D(Vector2(dx, dy), Vector2(-dy * inv_len, dx * inv_len), start))
+					xf_is_identity = false
+					RenderingServer.canvas_item_add_texture_rect_region(batch_ci, STROKE_UNIT_RECT, atlas_rid, STROKE_SRC_RECT, ink)
 		else:
 			var params: Array = cmd[8]
 			var is_warp: bool = not params.is_empty() and (
 				params[1] != 0.0 or params[2] != 0.0 or params[3] != 0.0 or params[4] != 0.0
 			)
 			if is_warp:
-				draw_order = _flush_batch(draw_order)
+				batch_ci = RID()
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
 				continue
 			var entry = _atlas_lookup(cmd[1])
 			if entry == null:
-				draw_order = _flush_batch(draw_order)
+				batch_ci = RID()
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
 				continue
 			var slot: int
@@ -751,11 +894,21 @@ func _build_draw_list() -> void:
 				var brightness: float = params[5] if not params.is_empty() else 0.0
 				slot = _alloc_param_slot(hue_shift, brightness, cmd[7])
 			if slot < 0:
-				draw_order = _flush_batch(draw_order)
+				batch_ci = RID()
 				draw_order = _emit_standalone_stamp(cmd, draw_order)
 				continue
-			_batch_quad(cmd, entry, slot)
-	draw_order = _flush_batch(draw_order)
+			if not batch_ci.is_valid():
+				batch_ci = _acquire_item(draw_order)
+				draw_order += 1
+				RenderingServer.canvas_item_set_material(batch_ci, mat_rid)
+			var off: Vector2 = cmd[3]
+			var x0: float = (entry[6] + off.x) if cmd[4] else off.x
+			var y0: float = (entry[7] + off.y) if cmd[4] else off.y
+			var w: float = entry[4]
+			var h: float = entry[5]
+			RenderingServer.canvas_item_add_set_transform(batch_ci, cmd[2])
+			xf_is_identity = false
+			RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(x0, y0, -w if cmd[5] else w, -h if cmd[6] else h), atlas_rid, entry[8], _slot_colors[slot])
 	if atlas_dirty:
 		atlas_texture.update(atlas_image)
 		atlas_dirty = false
