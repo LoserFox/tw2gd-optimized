@@ -14,6 +14,11 @@ extends Node2D
 
 var surface: SubViewport
 var canvas_root: Node2D
+var direct_root: Node2D
+var display_sprite: Sprite2D
+var _direct_mode := false
+var _direct_cmds: Array = []
+var _target_parent_ci: RID
 var premul_material: ShaderMaterial
 var patch_vp: SubViewport
 var patch_root: Node2D
@@ -59,6 +64,7 @@ const ATLAS_PAD := 1
 const MAX_PARAM_SLOTS := 256
 const STROKE_UV := Vector2(-1.0, -1.0)
 const STROKE_SRC_RECT := Rect2(0.0, 0.0, 1.0, 1.0)
+const DOT_SRC_RECT := Rect2(4.0, 0.0, 1.0, 1.0)
 const STROKE_UNIT_RECT := Rect2(0.0, -1.0, 1.0, 2.0)
 const CAP_SEGMENTS := 12
 const DOT_SEGMENTS := 16
@@ -203,15 +209,22 @@ func _ready() -> void:
 	add_child(surface)
 	canvas_root = Node2D.new()
 	surface.add_child(canvas_root)
-	var display := Sprite2D.new()
-	display.centered = false
-	display.texture = surface.get_texture()
+	_target_parent_ci = canvas_root.get_canvas_item()
+	direct_root = Node2D.new()
+	direct_root.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	add_child(direct_root)
+	var dci := direct_root.get_canvas_item()
+	RenderingServer.canvas_item_set_custom_rect(dci, true, Rect2(0.0, 0.0, float(stage_width), float(stage_height)))
+	RenderingServer.canvas_item_set_clip(dci, true)
+	display_sprite = Sprite2D.new()
+	display_sprite.centered = false
+	display_sprite.texture = surface.get_texture()
 	var alpha_shader := Shader.new()
 	alpha_shader.code = "shader_type canvas_item; render_mode unshaded, blend_premul_alpha;"
 	premul_material = ShaderMaterial.new()
 	premul_material.shader = alpha_shader
-	display.material = premul_material
-	add_child(display)
+	display_sprite.material = premul_material
+	add_child(display_sprite)
 	RenderingServer.frame_post_draw.connect(_complete_batch)
 
 static func has_non_ghost_effect(effects: Dictionary) -> bool:
@@ -347,7 +360,7 @@ func _acquire_item(draw_order: int) -> RID:
 	var ci: RID = item_pool.pop_back() if not item_pool.is_empty() else RenderingServer.canvas_item_create()
 	RenderingServer.canvas_item_clear(ci)
 	RenderingServer.canvas_item_set_material(ci, RID())
-	RenderingServer.canvas_item_set_parent(ci, canvas_root.get_canvas_item())
+	RenderingServer.canvas_item_set_parent(ci, _target_parent_ci)
 	RenderingServer.canvas_item_set_draw_index(ci, draw_order)
 	RenderingServer.canvas_item_set_visible(ci, true)
 	active_items.append(ci)
@@ -384,6 +397,7 @@ func clear_ink() -> void:
 		cpu_ink.fill(Color(0,0,0,0))
 	cpu_pending.clear()
 	pending.clear()
+	_direct_cmds.clear()
 	clear_pending = true
 	if trace_enabled:
 		trace_events.append(["clear"])
@@ -775,7 +789,7 @@ static var _EMPTY_INTS := PackedInt32Array()
 static var _EMPTY_FLOATS := PackedFloat32Array()
 var _dot_col_buf := PackedColorArray([Color.WHITE])
 
-func _build_draw_list() -> void:
+func _build_draw_list(skip_analytic_count: int = 0) -> void:
 	_release_active_items()
 	if pending.is_empty():
 		return
@@ -812,13 +826,10 @@ func _build_draw_list() -> void:
 			var dx := finish.x - start.x
 			var dy := finish.y - start.y
 			if absf(dx) < 1e-5 and absf(dy) < 1e-5:
-				RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D(Vector2(radius, 0.0), Vector2(0.0, radius), start))
-				xf_is_identity = false
-				_dot_col_buf[0] = ink
-				if diameter <= 4.0:
-					RenderingServer.canvas_item_add_triangle_array(batch_ci, _dot8_idxs, _dot8_pts, _dot_col_buf, _dot8_uvs, _EMPTY_INTS, _EMPTY_FLOATS, atlas_rid)
-				else:
-					RenderingServer.canvas_item_add_triangle_array(batch_ci, _dot_idxs, _dot_pts, _dot_col_buf, _dot_uvs, _EMPTY_INTS, _EMPTY_FLOATS, atlas_rid)
+				if not xf_is_identity:
+					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
+					xf_is_identity = true
+				RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(start.x - radius, start.y - radius, diameter, diameter), atlas_rid, DOT_SRC_RECT, ink)
 			elif start.y == finish.y:
 				if not xf_is_identity:
 					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
@@ -851,11 +862,6 @@ func _build_draw_list() -> void:
 			var diameter: float = cmd[2]
 			var ink: Color = cmd[3]
 			var radius := diameter * 0.5
-			var use8 := diameter <= 4.0
-			var dot_pts := _dot8_pts if use8 else _dot_pts
-			var dot_uvs := _dot8_uvs if use8 else _dot_uvs
-			var dot_idxs := _dot8_idxs if use8 else _dot_idxs
-			_dot_col_buf[0] = ink
 			var i := 0
 			while i + 1 < n:
 				var start := segs[i]
@@ -864,9 +870,10 @@ func _build_draw_list() -> void:
 				var dx := finish.x - start.x
 				var dy := finish.y - start.y
 				if absf(dx) < 1e-5 and absf(dy) < 1e-5:
-					RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D(Vector2(radius, 0.0), Vector2(0.0, radius), start))
-					xf_is_identity = false
-					RenderingServer.canvas_item_add_triangle_array(batch_ci, dot_idxs, dot_pts, _dot_col_buf, dot_uvs, _EMPTY_INTS, _EMPTY_FLOATS, atlas_rid)
+					if not xf_is_identity:
+						RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
+						xf_is_identity = true
+					RenderingServer.canvas_item_add_texture_rect_region(batch_ci, Rect2(start.x - radius, start.y - radius, diameter, diameter), atlas_rid, DOT_SRC_RECT, ink)
 				elif start.y == finish.y:
 					if not xf_is_identity:
 						RenderingServer.canvas_item_add_set_transform(batch_ci, Transform2D.IDENTITY)
@@ -961,19 +968,43 @@ func _build_draw_list() -> void:
 		param_texture.update(param_image)
 		param_dirty = false
 	if analytic_enabled and analytic_valid:
-		if analytic_flushed.size() + pending.size() > ANALYTIC_MAX_OPS:
+		var new_count := pending.size() - skip_analytic_count
+		if analytic_flushed.size() + new_count > ANALYTIC_MAX_OPS:
 			analytic_valid = false
 			analytic_flushed.clear()
-		else:
+		elif skip_analytic_count == 0:
 			analytic_flushed.append_array(pending)
+		else:
+			for ai in range(skip_analytic_count, pending.size()):
+				analytic_flushed.append(pending[ai])
 	pending.clear()
 
 func _process(_delta: float) -> void:
 	if headless or in_flight or (pending.is_empty() and not clear_pending):
 		return
-	surface.render_target_clear_mode = SubViewport.CLEAR_MODE_ONCE if clear_pending else SubViewport.CLEAR_MODE_NEVER
-	clear_pending = false
-	_build_draw_list()
+	if clear_pending:
+		_direct_mode = true
+		display_sprite.visible = false
+		_target_parent_ci = direct_root.get_canvas_item()
+		clear_pending = false
+		_direct_cmds = pending.duplicate()
+		_build_draw_list()
+		return
+	var skip_analytic := 0
+	if _direct_mode:
+		_direct_mode = false
+		display_sprite.visible = true
+		if not _direct_cmds.is_empty():
+			skip_analytic = _direct_cmds.size()
+			var merged := _direct_cmds
+			merged.append_array(pending)
+			pending = merged
+			_direct_cmds = []
+		surface.render_target_clear_mode = SubViewport.CLEAR_MODE_ONCE
+	else:
+		surface.render_target_clear_mode = SubViewport.CLEAR_MODE_NEVER
+	_target_parent_ci = canvas_root.get_canvas_item()
+	_build_draw_list(skip_analytic)
 	in_flight = true
 	surface.render_target_update_mode = SubViewport.UPDATE_ONCE
 
@@ -986,6 +1017,17 @@ func _complete_batch() -> void:
 func flush_gpu() -> void:
 	if headless or not surface:
 		return
+	var skip_analytic := 0
+	if _direct_mode:
+		_direct_mode = false
+		display_sprite.visible = true
+		if not _direct_cmds.is_empty():
+			skip_analytic = _direct_cmds.size()
+			var merged := _direct_cmds
+			merged.append_array(pending)
+			pending = merged
+			_direct_cmds = []
+		clear_pending = true
 	if not pending.is_empty() or clear_pending or in_flight:
 		var vp_rid := surface.get_viewport_rid()
 		var root_rid := get_tree().root.get_viewport_rid()
@@ -1000,7 +1042,8 @@ func flush_gpu() -> void:
 		if not pending.is_empty() or clear_pending:
 			surface.render_target_clear_mode = SubViewport.CLEAR_MODE_ONCE if clear_pending else SubViewport.CLEAR_MODE_NEVER
 			clear_pending = false
-			_build_draw_list()
+			_target_parent_ci = canvas_root.get_canvas_item()
+			_build_draw_list(skip_analytic)
 		RenderingServer.viewport_set_update_mode(vp_rid, RenderingServer.VIEWPORT_UPDATE_ONCE)
 		RenderingServer.force_draw(false)
 		RenderingServer.viewport_set_update_mode(root_rid, RenderingServer.VIEWPORT_UPDATE_WHEN_VISIBLE)
@@ -1239,6 +1282,7 @@ func render_scene_patch(own: Rect2, candidates: Array) -> PackedByteArray:
 
 func _exit_tree() -> void:
 	pending.clear()
+	_direct_cmds.clear()
 	_release_active_items()
 	_clear_patch_items()
 	for ci in item_pool:

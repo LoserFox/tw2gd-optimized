@@ -39,6 +39,12 @@ void vertex() {
 
 void fragment() {
 	if (v_uv.x < 0.0 || v_uv.y < 0.000732421875) {
+		if (v_uv.x > 0.00146484375) {
+			vec2 d = (v_uv - vec2(4.5 / 2048.0, 0.5 / 2048.0)) * 4096.0;
+			if (dot(d, d) > 1.0) {
+				discard;
+			}
+		}
 		COLOR = v_color;
 	} else {
 		vec4 texel = texture(TEXTURE, v_uv);
